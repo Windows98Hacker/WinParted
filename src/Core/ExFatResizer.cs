@@ -399,7 +399,7 @@ namespace WinParted.Core
 
             for (int ext = 1; ext <= 8; ext++)
             {
-                int extEnd = ext * sectorSize;
+                int extEnd = (ext + 1) * sectorSize;
                 bool okEnd = mainBoot[extEnd - 2] == 0x55 && mainBoot[extEnd - 1] == 0xAA;
                 bool ok512 = mainBoot[ext * sectorSize + 510] == 0x55 && mainBoot[ext * sectorSize + 511] == 0xAA;
                 if (!okEnd && !ok512)
@@ -699,12 +699,65 @@ namespace WinParted.Core
                         continue;
                     }
 
-                    if (eType == 0x81 || eType == 0x82 || eType == 0x83 || eType == 0xA0)
+                    if (eType == 0x81 || eType == 0x82 || eType == 0x83)
                     {
-                        if ((eType == 0x81 || eType == 0x82 || eType == 0x83) && dirIdx != 0)
+                        if (dirIdx != 0)
                             throw new InvalidDataException(string.Format("Unexpected root metadata entry 0x{0:X2} in subdirectory.", eType));
                         if (eType == 0x81 || eType == 0x82)
                             dirNode.HasAnyNonZeroChild = true;
+                        pos += 32;
+                        continue;
+                    }
+
+                    // Microsoft exFAT Spec Section 7.4: Volume GUID Directory Entry (0xA0) — carries 16B GUID at +6..21, never owns clusters
+                    if (eType == 0xA0)
+                    {
+                        int secCntA0 = dirBytes[pos + 1];
+                        int setLenA0 = (1 + secCntA0) * 32;
+                        if (pos + setLenA0 > dirBytes.Length)
+                            throw new InvalidDataException("Truncated exFAT VolumeGuid (0xA0) entry.");
+                        pos += setLenA0;
+                        continue;
+                    }
+
+                    // Microsoft exFAT Spec Section 6.1.1 / 6.2.1: Benign Primary entries (0xA1..0xBF, e.g. TexFAT padding, WinCE ACL, Vendor)
+                    // Safe to preserve ONLY when they do NOT own an unrecognized cluster chain!
+                    if (eType >= 0xA1 && eType <= 0xBF)
+                    {
+                        int secCnt = dirBytes[pos + 1];
+                        int setLen = (1 + secCnt) * 32;
+                        if (pos + setLen > dirBytes.Length)
+                            throw new InvalidDataException(string.Format("Truncated exFAT benign primary entry set 0x{0:X2}.", eType));
+
+                        // Microsoft exFAT Spec Section 6.2.1 Generic Primary Template:
+                        // +0 EntryType(1B), +1 SecondaryCount(1B), +2 SetChecksum(2B), +4 GeneralPrimaryFlags(2B, bit0=AllocationPossible),
+                        // +6 CustomDefined(14B), +20 FirstCluster(4B), +24 DataLength(8B)
+                        bool allocFlag = (dirBytes[pos + 4] & 0x01) != 0;
+                        uint benignFirstClus = BitConverter.ToUInt32(dirBytes, pos + 20);
+                        ulong benignDataLen = BitConverter.ToUInt64(dirBytes, pos + 24);
+                        if ((allocFlag && benignFirstClus != 0u) || (benignFirstClus >= 2u && benignDataLen > 0UL))
+                        {
+                            throw new NotSupportedException(string.Format(
+                                "exFAT benign primary entry 0x{0:X2} owns cluster chain starting at {1}; offline resize declined to prevent data loss.",
+                                eType, benignFirstClus));
+                        }
+                        for (int s = 1; s <= secCnt; s++)
+                        {
+                            byte stFlags = dirBytes[pos + s * 32 + 1];
+                            if ((stFlags & 0x01) != 0)
+                            {
+                                throw new NotSupportedException(string.Format(
+                                    "exFAT benign secondary entry 0x{0:X2} owns an unrecognized cluster chain; offline resize declined.",
+                                    dirBytes[pos + s * 32]));
+                            }
+                        }
+                        pos += setLen;
+                        continue;
+                    }
+                    if (eType >= 0xE0)
+                    {
+                        if ((dirBytes[pos + 1] & 0x01) != 0)
+                            throw new NotSupportedException(string.Format("Standalone exFAT secondary entry 0x{0:X2} owns a cluster chain; offline resize declined.", eType));
                         pos += 32;
                         continue;
                     }
@@ -953,9 +1006,6 @@ namespace WinParted.Core
             BitConverter.GetBytes(newClusterCount).CopyTo(bootRegion, 0x5C);
             BitConverter.GetBytes(newRootFirst).CopyTo(bootRegion, 0x60);
             bootRegion[0x70] = percentInUse;
-
-            if (updateVirtualUsedHint && MatchesAscii(bootRegion, 0x1C0, "WPU:"))
-                BitConverter.GetBytes(usedBytes).CopyTo(bootRegion, 0x1C4);
 
             uint chk = RawDiskEngine.ComputeExFatChecksum(bootRegion, 11 * sectorSize, true);
             byte[] chkBytes = BitConverter.GetBytes(chk);
@@ -1880,7 +1930,8 @@ namespace WinParted.Core
             long newLengthBytes,
             bool isVirtualImage,
             Action commitPartitionTable,
-            Action<int, string> progressCallback)
+            Action<int, string> progressCallback,
+            WalMoveJournal walJournal = null)
         {
             if (io == null) throw new ArgumentNullException("io");
             if (part == null) throw new ArgumentNullException("part");
@@ -1903,11 +1954,33 @@ namespace WinParted.Core
                 io.Flush();
             }
 
-            // Phase 2: Move (if StartOffset changed) and update PartitionOffset (+0x40) in Main + Backup Boot Regions
+            // Phase 2: Move (if StartOffset changed) via preallocated WAL journal and update PartitionOffset (+0x40) in Main + Backup Boot Regions
             if (newStartOffset != oldStartOffset)
             {
                 long moveBytes = Math.Min(currentLength, newLengthBytes);
-                MovePartitionRaw(io, currentStart, newStartOffset, moveBytes, progressCallback, 45, 75);
+                if (walJournal != null)
+                {
+                    walJournal.ExecuteMove(
+                        delegate(long off, int len) { return io.ReadAt(off, len); },
+                        delegate(long off, byte[] data) { io.WriteAt(off, data); },
+                        delegate() { io.Flush(); },
+                        delegate(int pct)
+                        {
+                            if (progressCallback != null)
+                                progressCallback(45 + (pct * 30) / 100, string.Format("Journaled exFAT sector move ({0}%)...", pct));
+                        });
+                    if (newStartOffset > currentStart)
+                    {
+                        long clearLen = Math.Min(65536L, newStartOffset - currentStart);
+                        clearLen = (clearLen / initBoot.SectorSize) * initBoot.SectorSize;
+                        if (clearLen > 0)
+                            io.WriteAt(currentStart, new byte[(int)clearLen]);
+                    }
+                }
+                else
+                {
+                    MovePartitionRaw(io, currentStart, newStartOffset, moveBytes, progressCallback, 45, 75);
+                }
                 currentStart = newStartOffset;
 
                 ExFatBootGeometry movedBoot = ReadAndValidateBoot(io, currentStart, moveBytes);
@@ -1943,6 +2016,9 @@ namespace WinParted.Core
                 commitPartitionTable();
             }
             io.Flush();
+
+            if (walJournal != null)
+                walJournal.CompleteAndDelete();
 
             // Refresh PartitionEntry stats from the finalized volume
             ExFatBootGeometry finalBoot = ReadAndValidateBoot(io, newStartOffset, newLengthBytes);

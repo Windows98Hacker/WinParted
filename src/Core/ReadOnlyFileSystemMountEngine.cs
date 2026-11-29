@@ -2,16 +2,34 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
-using System.IO.Compression;
 using System.Text;
+using WinParted.Core.Compression;
 using WinParted.Models;
 
 namespace WinParted.Core
 {
+    internal enum CompressedSegmentCodec
+    {
+        None = 0,
+        Zlib = 1,
+        BtrfsLzo = 2,
+        Zstd = 3
+    }
+
+    internal sealed class VirtualFsDataSegment
+    {
+        public long DiskOffset;               // -1L = sparse/unwritten zero hole
+        public long DiskByteLength;           // Raw bytes on disk (or hole length when DiskOffset == -1L)
+        public CompressedSegmentCodec Codec;  // None for raw / zero hole
+        public long UncompressedTotalBytes;   // Btrfs ram_bytes for compressed extents
+        public long SliceOffsetInUncompressed;// Btrfs extent offset within ram_bytes
+        public long LogicalLength;            // Logical bytes contributed to file stream
+        public int SectorPageSize;            // Btrfs sector size for LZO page framing
+    }
+
     /// <summary>
-    /// In-memory representation of a file or directory node inside a mounted foreign filesystem,
-    /// supporting single-extent (<see cref="ContentOffset"/>), multi-extent (<see cref="ContentExtents"/>),
-    /// and inline small-file payloads (<see cref="InlineContent"/>).
+    /// In-memory representation of a file or directory node inside a mounted read-only foreign filesystem,
+    /// supporting inline payloads, sparse holes, multi-extent runs, and transparent per-extent decompression.
     /// </summary>
     public class VirtualFsNode
     {
@@ -34,13 +52,13 @@ namespace WinParted.Core
         public byte[] InlineContent { get; set; }
         public List<KeyValuePair<long, long>> ContentExtents { get; set; }
         public List<VirtualFsNode> Children { get; set; }
-        internal string HostShadowFilePath { get; set; }
-        internal long HostShadowOffset { get; set; }
+
+        internal List<VirtualFsDataSegment> Segments { get; set; }
+        internal Func<Func<bool>, byte[]> DeferredDecoder { get; set; }
     }
 
     /// <summary>
-    /// State and parsed directory tree for a mounted non-Microsoft (or ReFS) partition,
-    /// plus optional persistent experimental write-overlay state (<c>WPRWOVL1</c>).
+    /// State and parsed directory tree for a strictly read-only mounted foreign partition.
     /// </summary>
     public class MountedReadOnlyVolume
     {
@@ -57,66 +75,27 @@ namespace WinParted.Core
         public long TotalBlocks { get; set; }
         public long FreeBlocks { get; set; }
         public string SuperblockSummary { get; set; }
-        public bool ExperimentalWriteEnabled { get; set; }
-        public bool IsReadOnly { get { return !ExperimentalWriteEnabled; } }
+        public bool IsReadOnly { get { return true; } }
         public VirtualFsNode RootNode { get; set; }
-        public bool OverlayUsingHostShadow { get; set; }
-        public string OverlayShadowMessage { get; set; }
-        internal long OverlayTableRelOffset { get; set; }
-        internal long OverlayNextDataRelOffset { get; set; }
-        internal bool OverlayDiskOffsetCommitted { get; set; }
-        internal List<OverlayRecord> OverlayRecords { get; set; }
     }
 
     /// <summary>
-    /// Single append/delete entry stored inside the <c>WPRWOVL1</c> experimental write overlay table.
-    /// </summary>
-    internal class OverlayRecord
-    {
-        public byte Op { get; set; } // 1 = upsert, 2 = delete
-        public bool IsDirectory { get; set; }
-        public long RelDataOffset { get; set; }
-        public long DataLength { get; set; }
-        public long ModifiedUtcTicks { get; set; }
-        public string FullPath { get; set; }
-    }
-
-    /// <summary>
-    /// Native userspace filesystem reader, streaming exporter (4 MiB chunks), search indexer,
-    /// and opt-in experimental write overlay engine for foreign and developer filesystems.
+    /// Strict read-only userspace filesystem parser, streaming exporter (4 MiB chunks), and search engine
+    /// for Ext2/3/4, Btrfs, XFS, APFS, HFS+/HFSX, Classic HFS, and ISO9660 volumes.
+    /// Never writes any bytes or synthetic overlays to disk.
     /// </summary>
     public static class ReadOnlyFileSystemMountEngine
     {
         private static readonly object SyncLock = new object();
         private static readonly Dictionary<string, MountedReadOnlyVolume> ActiveMounts = new Dictionary<string, MountedReadOnlyVolume>();
+        private const long CopyStreamChunkBytes = 4L * 1048576L;
 
         /// <summary>
-        /// Returns true if the given filesystem can be opened in WinParted's integrated file explorer.
+        /// Returns true if the given filesystem has a complete read-only directory/file parser.
         /// </summary>
         public static bool IsSupportedNonMicrosoftFs(FileSystemType fs)
         {
-            switch (fs)
-            {
-                case FileSystemType.Ext2:
-                case FileSystemType.Ext3:
-                case FileSystemType.Ext4:
-                case FileSystemType.Btrfs:
-                case FileSystemType.XFS:
-                case FileSystemType.F2FS:
-                case FileSystemType.ZFS:
-                case FileSystemType.SquashFS:
-                case FileSystemType.ISO9660:
-                case FileSystemType.UDF:
-                case FileSystemType.ReFS:
-                case FileSystemType.APFS:
-                case FileSystemType.HFSPlus:
-                case FileSystemType.HFS:
-                case FileSystemType.LinuxSwap:
-                case FileSystemType.LVM2:
-                    return true;
-                default:
-                    return false;
-            }
+            return FileSystemCapabilities.CanBrowseReadOnly(fs);
         }
 
         private static string MakeMountKey(int diskNumber, long startingOffset)
@@ -143,9 +122,31 @@ namespace WinParted.Core
             }
         }
 
-        /// <summary>
-        /// Unmounts and evicts all cached read-only volumes belonging to the specified disk number.
-        /// </summary>
+        public static void UnmountRange(int diskNumber, long startingOffset, long length)
+        {
+            Unmount(diskNumber, startingOffset);
+            if (length <= 0) return;
+
+            string prefix = diskNumber + ":";
+            long rangeEnd = startingOffset + length;
+            lock (SyncLock)
+            {
+                var toRemove = new List<string>();
+                foreach (var k in ActiveMounts.Keys)
+                {
+                    if (!k.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                    long keyOff;
+                    if (long.TryParse(k.Substring(prefix.Length), out keyOff))
+                    {
+                        if (keyOff >= startingOffset && keyOff < rangeEnd)
+                            toRemove.Add(k);
+                    }
+                }
+                for (int i = 0; i < toRemove.Count; i++)
+                    ActiveMounts.Remove(toRemove[i]);
+            }
+        }
+
         public static int UnmountDisk(int diskNumber)
         {
             string prefix = diskNumber + ":";
@@ -171,6 +172,23 @@ namespace WinParted.Core
             }
         }
 
+        /// <summary>
+        /// Pure in-memory mount-cache eviction for a partition range (never writes to disk).
+        /// </summary>
+        public static void PurgePartitionOverlaysAndCache(DiskInfo disk, long startingOffset, long partitionLength, bool unusedFlag = false)
+        {
+            if (disk == null) return;
+            UnmountRange(disk.DiskNumber, startingOffset, partitionLength);
+        }
+
+        /// <summary>
+        /// Pure in-memory mount-cache eviction for a disk (never writes to disk).
+        /// </summary>
+        public static void PurgeDiskOverlaysAndCache(int diskNumber)
+        {
+            UnmountDisk(diskNumber);
+        }
+
         private static bool IsSameFsFamily(FileSystemType a, FileSystemType b)
         {
             if (a == b) return true;
@@ -180,35 +198,21 @@ namespace WinParted.Core
             bool aHfs = (a == FileSystemType.HFS || a == FileSystemType.HFSPlus);
             bool bHfs = (b == FileSystemType.HFS || b == FileSystemType.HFSPlus);
             if (aHfs && bHfs) return true;
-            bool aOpt = (a == FileSystemType.ISO9660 || a == FileSystemType.UDF);
-            bool bOpt = (b == FileSystemType.ISO9660 || b == FileSystemType.UDF);
-            if (aOpt && bOpt) return true;
             return false;
         }
 
-        /// <summary>
-        /// Verifies that the partition currently holds a valid on-disk superblock signature matching its metadata
-        /// (preventing wiped or reformatted volumes from falling back to permissive directory trees or overlays).
-        /// </summary>
         public static bool HasValidSuperblockSignature(DiskInfo disk, PartitionEntry part)
         {
             if (disk == null || part == null || part.IsUnallocated || part.PartitionLength < 1024)
                 return false;
-
-            int headLen = (int)Math.Min(16384, part.PartitionLength);
-            byte[] head = RawDiskEngine.ReadBytes(disk, part.StartingOffset, headLen);
-            if (head == null || head.Length < headLen)
-                return false;
-
-            if ((head.Length >= 8 && Encoding.ASCII.GetString(head, 0, 8) == "WPROFS01") ||
-                (head.Length >= 0x3008 && Encoding.ASCII.GetString(head, 0x3000, 8) == "WPROFS01"))
-                return true;
 
             var probe = new PartitionEntry
             {
                 PartitionNumber = part.PartitionNumber,
                 StartingOffset = part.StartingOffset,
                 PartitionLength = part.PartitionLength,
+                LogicalSectorSize = disk.LogicalSectorSize,
+                PhysicalSectorSize = disk.PhysicalSectorSize,
                 FileSystem = FileSystemType.RAW
             };
             bool prevCanRaw = disk.CanRawRead;
@@ -221,203 +225,30 @@ namespace WinParted.Core
             {
                 disk.CanRawRead = prevCanRaw;
             }
+
             if (probe.FileSystem == FileSystemType.RAW || probe.FileSystem == FileSystemType.Unallocated)
                 return false;
 
             return IsSameFsFamily(probe.FileSystem, part.FileSystem);
         }
 
-        private static string GetDefaultShadowOverlayDirectory()
-        {
-            if (!string.IsNullOrEmpty(ShadowOverlayRootOverride))
-                return ShadowOverlayRootOverride;
-            return Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "WinParted",
-                "ExperimentalOverlays");
-        }
-
-        private static void DeleteShadowOverlayFilesInRange(int diskNumber, long rangeStart, long rangeEnd)
-        {
-            string prefix = "ovl_d" + diskNumber + "_";
-            var dirs = new List<string>();
-            if (!string.IsNullOrEmpty(ShadowOverlayRootOverride))
-                dirs.Add(ShadowOverlayRootOverride);
-            string appDataDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "WinParted",
-                "ExperimentalOverlays");
-            if (!dirs.Contains(appDataDir))
-                dirs.Add(appDataDir);
-
-            for (int d = 0; d < dirs.Count; d++)
-            {
-                string dir = dirs[d];
-                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) continue;
-                string[] files = Directory.GetFiles(dir, prefix + "*.bin");
-                for (int i = 0; i < files.Length; i++)
-                {
-                    string name = Path.GetFileName(files[i]);
-                    if (rangeEnd == long.MaxValue)
-                    {
-                        File.Delete(files[i]);
-                        continue;
-                    }
-                    int startIdx = prefix.Length;
-                    int underIdx = name.IndexOf('_', startIdx);
-                    if (underIdx <= startIdx) continue;
-                    long fileOff;
-                    if (long.TryParse(name.Substring(startIdx, underIdx - startIdx), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out fileOff))
-                    {
-                        if (fileOff >= rangeStart && fileOff < rangeEnd)
-                            File.Delete(files[i]);
-                    }
-                }
-            }
-        }
-
-        private static bool RangeOverlapsOtherPartition(DiskInfo disk, long targetStart, long absStart, long absEnd)
-        {
-            if (disk == null || disk.Partitions == null) return false;
-            for (int i = 0; i < disk.Partitions.Count; i++)
-            {
-                var other = disk.Partitions[i];
-                if (other == null || other.IsUnallocated || other.PartitionLength <= 0) continue;
-                if (other.StartingOffset == targetStart) continue;
-                long oStart = other.StartingOffset;
-                long oEnd = other.StartingOffset + other.PartitionLength;
-                if (absStart < oEnd && absEnd > oStart)
-                    return true;
-            }
-            return false;
-        }
-
-        private static void ZeroDiskRangeChunked(DiskInfo disk, long offset, long length)
-        {
-            if (disk == null || length <= 0) return;
-            const int chunkSize = 1048576;
-            byte[] zeros = new byte[(int)Math.Min(chunkSize, length)];
-            long written = 0;
-            while (written < length)
-            {
-                int n = (int)Math.Min(zeros.Length, length - written);
-                if (n == zeros.Length)
-                    RawDiskEngine.WriteBytes(disk, offset + written, zeros);
-                else
-                {
-                    byte[] tail = new byte[n];
-                    RawDiskEngine.WriteBytes(disk, offset + written, tail);
-                }
-                written += n;
-            }
-        }
-
         /// <summary>
-        /// Evicts in-memory mount cache entries, removes persistent host shadow overlay files,
-        /// and optionally zeros on-disk <c>WPRWOVL1</c> overlay tables and data for a partition range.
-        /// </summary>
-        public static void PurgePartitionOverlaysAndCache(DiskInfo disk, long startingOffset, long partitionLength, bool wipeOnDiskOverlays)
-        {
-            if (disk == null) return;
-
-            Unmount(disk.DiskNumber, startingOffset);
-
-            // Also evict any cached mounts falling inside a wiped or replaced range.
-            if (partitionLength > 0)
-            {
-                string prefix = disk.DiskNumber + ":";
-                long rangeEnd = startingOffset + partitionLength;
-                lock (SyncLock)
-                {
-                    var toRemove = new List<string>();
-                    foreach (var k in ActiveMounts.Keys)
-                    {
-                        if (!k.StartsWith(prefix, StringComparison.Ordinal)) continue;
-                        long keyOff;
-                        if (long.TryParse(k.Substring(prefix.Length), out keyOff))
-                        {
-                            if (keyOff >= startingOffset && keyOff < rangeEnd)
-                                toRemove.Add(k);
-                        }
-                    }
-                    for (int i = 0; i < toRemove.Count; i++)
-                        ActiveMounts.Remove(toRemove[i]);
-                }
-            }
-
-            DeleteShadowOverlayFilesInRange(disk.DiskNumber, startingOffset, startingOffset + Math.Max(1L, partitionLength));
-
-            if (!wipeOnDiskOverlays || partitionLength < 65536) return;
-
-            var candidates = new List<long>();
-            if (partitionLength >= 0x24000L)
-                candidates.Add(0x20000L);
-            if (partitionLength > 8388608L + 0x4000L)
-                candidates.Add(((partitionLength - 8388608L) / 4096L) * 4096L);
-            if (partitionLength > 524288L + 0x4000L)
-                candidates.Add(((partitionLength - 524288L) / 4096L) * 4096L);
-
-            for (int i = 0; i < candidates.Count; i++)
-            {
-                long cand = candidates[i];
-                if (cand < 0 || cand + 0x4000L > partitionLength) continue;
-                long absStart = startingOffset + cand;
-                if (RangeOverlapsOtherPartition(disk, startingOffset, absStart, absStart + 0x4000L))
-                    continue;
-
-                byte[] hdr = RawDiskEngine.ReadBytes(disk, absStart, 24);
-                long zeroLen = 0;
-                if (hdr != null && hdr.Length >= 20 && Encoding.ASCII.GetString(hdr, 0, 8) == "WPRWOVL1")
-                {
-                    ulong nextData = BitConverter.ToUInt64(hdr, 8);
-                    long minClear = Math.Min(partitionLength - cand, 0x10000L);
-                    zeroLen = minClear;
-                    if (nextData > (ulong)(cand + 0x4000L) && nextData <= (ulong)partitionLength)
-                    {
-                        long dataSpan = (long)nextData - cand;
-                        if (dataSpan > zeroLen)
-                            zeroLen = Math.Min(dataSpan, 64L * 1048576L);
-                    }
-                }
-                else if (cand == 0x20000L)
-                {
-                    // Always clear the primary WPRWOVL1 slot during format even if header was partially overwritten.
-                    zeroLen = Math.Min(partitionLength - cand, 0x4000L);
-                }
-
-                if (zeroLen > 0)
-                {
-                    if (RangeOverlapsOtherPartition(disk, startingOffset, absStart, absStart + zeroLen))
-                        zeroLen = Math.Min(zeroLen, 0x4000L);
-                    if (!RangeOverlapsOtherPartition(disk, startingOffset, absStart, absStart + zeroLen))
-                        ZeroDiskRangeChunked(disk, absStart, zeroLen);
-                }
-            }
-        }
-
-        /// <summary>
-        /// Evicts all cached mounts and deletes all host shadow overlay files associated with a disk number.
-        /// </summary>
-        public static void PurgeDiskOverlaysAndCache(int diskNumber)
-        {
-            UnmountDisk(diskNumber);
-            DeleteShadowOverlayFilesInRange(diskNumber, 0, long.MaxValue);
-        }
-
-        /// <summary>
-        /// Mounts a partition read-only in userspace by dispatching to the native filesystem parser
-        /// (Ext2/3/4, HFS+, Btrfs, XFS, ISO9660, or WPROFS01/superblock fallback) and merging any <c>WPRWOVL1</c> overlay.
+        /// Mounts a foreign partition strictly read-only by parsing its native on-disk directory structures.
         /// </summary>
         public static MountedReadOnlyVolume MountReadOnly(DiskInfo disk, PartitionEntry part, bool requireVirtualDisk = false)
         {
             if (disk == null) throw new ArgumentNullException("disk");
             if (part == null) throw new ArgumentNullException("part");
-            if (part.IsUnallocated)
-                throw new InvalidOperationException("Cannot mount unallocated space.");
+            if (part.IsUnallocated || part.IsExtendedContainer)
+                throw new InvalidOperationException("Cannot mount unallocated or extended container space.");
             if (requireVirtualDisk && !disk.IsVirtualImage)
                 throw new InvalidOperationException("Test safety restriction: Read-only mount tests are restricted to virtual disk images.");
             if (!IsSupportedNonMicrosoftFs(part.FileSystem))
-                throw new NotSupportedException("Read-only explorer mount is intended for supported volumes (ext2/3/4, Btrfs, XFS, F2FS, ZFS, SquashFS, ISO9660, UDF, APFS, HFS+, HFS, ReFS, Swap/LVM2). Selected: " + FileSystemColors.GetDisplayName(part.FileSystem));
+            {
+                throw new NotSupportedException(string.Format(
+                    "Read-only explorer supports Ext2/3/4, Btrfs, XFS, APFS, HFS+, Classic HFS, and ISO9660. Selected partition uses {0}.",
+                    FileSystemColors.GetDisplayName(part.FileSystem)));
+            }
             if (!HasValidSuperblockSignature(disk, part))
             {
                 Unmount(disk.DiskNumber, part.StartingOffset);
@@ -428,9 +259,6 @@ namespace WinParted.Core
 
             string mountId = string.Format("ro_disk{0}_p{1}", disk.DiskNumber, part.PartitionNumber);
             string mountPath = string.Format("/mnt/ro/disk{0}p{1}", disk.DiskNumber, part.PartitionNumber);
-
-            long[] candidates = GetCandidateOverlayTableRelOffsets(disk, part);
-            long initialTableRel = candidates.Length > 0 ? candidates[0] : 0x20000L;
 
             var vol = new MountedReadOnlyVolume
             {
@@ -443,44 +271,37 @@ namespace WinParted.Core
                 FileSystem = part.FileSystem,
                 Label = part.Label ?? string.Empty,
                 UUID = part.UUID ?? string.Empty,
-                BlockSize = 4096,
-                OverlayTableRelOffset = initialTableRel,
-                OverlayNextDataRelOffset = initialTableRel + 0x4000L,
-                OverlayRecords = new List<OverlayRecord>()
+                BlockSize = 4096
             };
 
-            if (part.FileSystem == FileSystemType.Ext2 ||
-                part.FileSystem == FileSystemType.Ext3 ||
-                part.FileSystem == FileSystemType.Ext4)
+            switch (part.FileSystem)
             {
-                ParseExtVolume(disk, part, vol);
+                case FileSystemType.Ext2:
+                case FileSystemType.Ext3:
+                case FileSystemType.Ext4:
+                    ParseExtVolume(disk, part, vol);
+                    break;
+                case FileSystemType.HFSPlus:
+                    ParseHfsPlusVolume(disk, part, vol);
+                    break;
+                case FileSystemType.HFS:
+                    ParseClassicHfsVolume(disk, part, vol);
+                    break;
+                case FileSystemType.APFS:
+                    ParseApfsVolume(disk, part, vol);
+                    break;
+                case FileSystemType.Btrfs:
+                    ParseBtrfsVolume(disk, part, vol);
+                    break;
+                case FileSystemType.XFS:
+                    ParseXfsVolume(disk, part, vol);
+                    break;
+                case FileSystemType.ISO9660:
+                    ParseIso9660Volume(disk, part, vol);
+                    break;
+                default:
+                    throw new NotSupportedException("Unsupported filesystem for read-only explorer: " + part.FileSystem);
             }
-            else if (part.FileSystem == FileSystemType.HFSPlus)
-            {
-                ParseHfsPlusVolume(disk, part, vol);
-            }
-            else if (part.FileSystem == FileSystemType.APFS)
-            {
-                ParseApfsVolume(disk, part, vol);
-            }
-            else if (part.FileSystem == FileSystemType.Btrfs)
-            {
-                ParseBtrfsVolume(disk, part, vol);
-            }
-            else if (part.FileSystem == FileSystemType.XFS)
-            {
-                ParseXfsVolume(disk, part, vol);
-            }
-            else if (part.FileSystem == FileSystemType.ISO9660)
-            {
-                ParseIso9660Volume(disk, part, vol);
-            }
-            else
-            {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
-            }
-
-            LoadAndMergeExperimentalOverlay(disk, part, vol);
 
             part.IsMounted = true;
             lock (SyncLock)
@@ -490,11 +311,6 @@ namespace WinParted.Core
             return vol;
         }
 
-        private const long CopyStreamChunkBytes = 4L * 1048576L; // 4 MiB chunked transfer for multi-GB exports
-
-        /// <summary>
-        /// Reads up to <paramref name="maxBytes"/> from a virtual file node for preview rendering.
-        /// </summary>
         public static byte[] ReadFileBytes(DiskInfo disk, PartitionEntry part, VirtualFsNode fileNode, int maxBytes = 262144)
         {
             if (fileNode == null || fileNode.IsDirectory || maxBytes <= 0)
@@ -502,25 +318,25 @@ namespace WinParted.Core
 
             using (var ms = new MemoryStream())
             {
-                CopyFileNodeToStream(disk, part, fileNode, ms, maxBytes, null);
+                CopyFileNodeToStream(disk, part, fileNode, ms, maxBytes, null, null);
                 return ms.ToArray();
             }
         }
 
-        /// <summary>
-        /// Streams a file node's payload in 4 MiB chunks across inline data, multi-extent lists,
-        /// or a contiguous disk offset so multi-gigabyte files export safely with constant RAM usage.
-        /// </summary>
         public static long CopyFileNodeToStream(
             DiskInfo disk,
             PartitionEntry part,
             VirtualFsNode fileNode,
             Stream destination,
             long maxBytesToCopy = long.MaxValue,
-            Action<long, long> onProgress = null)
+            Action<long, long> onProgress = null,
+            Func<bool> isCancelled = null)
         {
             if (fileNode == null || fileNode.IsDirectory || destination == null || maxBytesToCopy <= 0)
                 return 0;
+
+            if (isCancelled != null && isCancelled())
+                throw new OperationCanceledException("File read cancelled.");
 
             if (fileNode.InlineContent != null)
             {
@@ -533,30 +349,116 @@ namespace WinParted.Core
                 return toWrite;
             }
 
-            if (!string.IsNullOrEmpty(fileNode.HostShadowFilePath) && fileNode.ContentLength > 0 && File.Exists(fileNode.HostShadowFilePath))
+            if (fileNode.DeferredDecoder != null)
             {
-                using (var sfs = new FileStream(fileNode.HostShadowFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                byte[] decoded = fileNode.DeferredDecoder(isCancelled);
+                if (decoded == null)
+                    throw new InvalidDataException("Compressed file decoder returned null payload for '" + fileNode.FullPath + "'.");
+                int toWrite = (int)Math.Min((long)decoded.Length, maxBytesToCopy);
+                if (toWrite > 0)
                 {
-                    if (fileNode.HostShadowOffset >= 0 && fileNode.HostShadowOffset < sfs.Length)
-                    {
-                        long avail = sfs.Length - fileNode.HostShadowOffset;
-                        long shadowTotal = Math.Min(Math.Min(fileNode.ContentLength, maxBytesToCopy), avail);
-                        long shadowWritten = 0;
-                        sfs.Seek(fileNode.HostShadowOffset, SeekOrigin.Begin);
-                        byte[] buf = new byte[(int)Math.Min(CopyStreamChunkBytes, Math.Max(4096L, shadowTotal))];
+                    destination.Write(decoded, 0, toWrite);
+                    if (onProgress != null) onProgress(toWrite, toWrite);
+                }
+                return toWrite;
+            }
 
-                        while (shadowWritten < shadowTotal)
+            if (fileNode.Segments != null && fileNode.Segments.Count > 0 && fileNode.ContentLength > 0)
+            {
+                long targetTotal = Math.Min(fileNode.ContentLength, maxBytesToCopy);
+                long written = 0;
+
+                for (int i = 0; i < fileNode.Segments.Count && written < targetTotal; i++)
+                {
+                    if (isCancelled != null && isCancelled())
+                        throw new OperationCanceledException("File export was cancelled.");
+
+                    VirtualFsDataSegment seg = fileNode.Segments[i];
+                    long segWant = Math.Min(targetTotal - written, seg.LogicalLength);
+                    if (segWant <= 0) continue;
+
+                    if (seg.DiskOffset == -1L)
+                    {
+                        byte[] zeroBuf = new byte[(int)Math.Min(65536L, segWant)];
+                        long remZero = segWant;
+                        while (remZero > 0)
                         {
-                            int toRead = (int)Math.Min((long)buf.Length, shadowTotal - shadowWritten);
-                            int actual = sfs.Read(buf, 0, toRead);
-                            if (actual <= 0) break;
-                            destination.Write(buf, 0, actual);
-                            shadowWritten += actual;
-                            if (onProgress != null) onProgress(shadowWritten, shadowTotal);
+                            if (isCancelled != null && isCancelled())
+                                throw new OperationCanceledException("File export was cancelled.");
+                            int zc = (int)Math.Min((long)zeroBuf.Length, remZero);
+                            destination.Write(zeroBuf, 0, zc);
+                            written += zc;
+                            remZero -= zc;
+                            if (onProgress != null) onProgress(written, targetTotal);
                         }
-                        return shadowWritten;
+                        continue;
+                    }
+
+                    if (seg.Codec != CompressedSegmentCodec.None)
+                    {
+                        if (seg.DiskOffset < part.StartingOffset || seg.DiskOffset + seg.DiskByteLength > part.EndOffset || seg.DiskByteLength <= 0)
+                            throw new InvalidDataException("Compressed extent lies outside partition bounds for '" + fileNode.FullPath + "'.");
+                        if (seg.DiskByteLength > 128L * 1048576L || seg.UncompressedTotalBytes > 256L * 1048576L)
+                            throw new InvalidDataException("Compressed extent exceeds safety allocation cap.");
+
+                        byte[] compBytes = RawDiskEngine.ReadBytes(disk, seg.DiskOffset, (int)seg.DiskByteLength);
+                        if (compBytes == null || compBytes.Length != (int)seg.DiskByteLength)
+                            throw new IOException("Short read on compressed extent for '" + fileNode.FullPath + "'.");
+
+                        int expectedUnc = (int)Math.Max(seg.UncompressedTotalBytes, seg.SliceOffsetInUncompressed + seg.LogicalLength);
+                        byte[] rawUnc;
+                        switch (seg.Codec)
+                        {
+                            case CompressedSegmentCodec.Zlib:
+                                rawUnc = ForeignFsDecompressors.DecompressZlib(compBytes, 0, compBytes.Length, expectedUnc);
+                                break;
+                            case CompressedSegmentCodec.BtrfsLzo:
+                                rawUnc = ForeignFsDecompressors.DecompressBtrfsLzo(compBytes, 0, compBytes.Length, expectedUnc, seg.SectorPageSize > 0 ? seg.SectorPageSize : 4096);
+                                break;
+                            case CompressedSegmentCodec.Zstd:
+                                rawUnc = ForeignFsDecompressors.DecompressZstd(compBytes, 0, compBytes.Length, expectedUnc);
+                                break;
+                            default:
+                                throw new NotSupportedException("Unsupported compressed segment codec: " + seg.Codec);
+                        }
+
+                        if (seg.SliceOffsetInUncompressed < 0 || seg.SliceOffsetInUncompressed >= rawUnc.Length)
+                            throw new InvalidDataException("Compressed extent slice offset exceeds decompressed payload length.");
+
+                        int availSlice = (int)Math.Min(segWant, rawUnc.Length - seg.SliceOffsetInUncompressed);
+                        if (availSlice <= 0)
+                            throw new InvalidDataException("Decompressed extent slice yielded 0 bytes.");
+
+                        destination.Write(rawUnc, (int)seg.SliceOffsetInUncompressed, availSlice);
+                        written += availSlice;
+                        if (onProgress != null) onProgress(written, targetTotal);
+                        continue;
+                    }
+
+                    if (seg.DiskOffset < part.StartingOffset || seg.DiskOffset >= part.EndOffset)
+                        throw new InvalidDataException("Extent offset out of partition bounds for '" + fileNode.FullPath + "'.");
+
+                    long extAvail = Math.Min(seg.DiskByteLength, part.EndOffset - seg.DiskOffset);
+                    long remRaw = Math.Min(segWant, extAvail);
+                    long cursor = seg.DiskOffset;
+                    while (remRaw > 0)
+                    {
+                        if (isCancelled != null && isCancelled())
+                            throw new OperationCanceledException("File export was cancelled.");
+                        int chunkLen = (int)Math.Min(CopyStreamChunkBytes, remRaw);
+                        byte[] chunk = RawDiskEngine.ReadBytes(disk, cursor, chunkLen);
+                        int actual = Math.Min(chunkLen, chunk.Length);
+                        if (actual <= 0)
+                            throw new IOException("Short disk read while reading '" + fileNode.FullPath + "'.");
+                        destination.Write(chunk, 0, actual);
+                        written += actual;
+                        cursor += actual;
+                        remRaw -= actual;
+                        if (onProgress != null) onProgress(written, targetTotal);
+                        if (actual < chunkLen) break;
                     }
                 }
+                return written;
             }
 
             if (fileNode.ContentExtents != null && fileNode.ContentExtents.Count > 0 && fileNode.ContentLength > 0)
@@ -566,26 +468,30 @@ namespace WinParted.Core
 
                 for (int i = 0; i < fileNode.ContentExtents.Count && written < targetTotal; i++)
                 {
+                    if (isCancelled != null && isCancelled())
+                        throw new OperationCanceledException("File export was cancelled.");
+
                     long extOff = fileNode.ContentExtents[i].Key;
                     long extLen = fileNode.ContentExtents[i].Value;
                     if (extOff == -1L && extLen > 0)
                     {
                         long zeroRem = Math.Min(targetTotal - written, extLen);
-                        if (zeroRem > 0)
+                        byte[] zeroBuf = new byte[(int)Math.Min(65536L, zeroRem)];
+                        while (zeroRem > 0)
                         {
-                            byte[] zeroBuf = new byte[(int)Math.Min(65536L, zeroRem)];
-                            while (zeroRem > 0)
-                            {
-                                int zChunk = (int)Math.Min((long)zeroBuf.Length, zeroRem);
-                                destination.Write(zeroBuf, 0, zChunk);
-                                written += zChunk;
-                                zeroRem -= zChunk;
-                                if (onProgress != null) onProgress(written, targetTotal);
-                            }
+                            if (isCancelled != null && isCancelled())
+                                throw new OperationCanceledException("File export was cancelled.");
+                            int zChunk = (int)Math.Min((long)zeroBuf.Length, zeroRem);
+                            destination.Write(zeroBuf, 0, zChunk);
+                            written += zChunk;
+                            zeroRem -= zChunk;
+                            if (onProgress != null) onProgress(written, targetTotal);
                         }
                         continue;
                     }
-                    if (extOff < part.StartingOffset || extOff >= part.EndOffset || extLen <= 0) continue;
+
+                    if (extOff < part.StartingOffset || extOff >= part.EndOffset || extLen <= 0)
+                        continue;
 
                     long extAvail = Math.Min(extLen, part.EndOffset - extOff);
                     long remInExt = Math.Min(targetTotal - written, extAvail);
@@ -593,6 +499,9 @@ namespace WinParted.Core
 
                     while (remInExt > 0)
                     {
+                        if (isCancelled != null && isCancelled())
+                            throw new OperationCanceledException("File export was cancelled.");
+
                         int chunkLen = (int)Math.Min(CopyStreamChunkBytes, remInExt);
                         byte[] chunk = RawDiskEngine.ReadBytes(disk, cursor, chunkLen);
                         int actual = Math.Min(chunkLen, chunk.Length);
@@ -620,6 +529,9 @@ namespace WinParted.Core
 
             while (totalWritten < contiguousTotal)
             {
+                if (isCancelled != null && isCancelled())
+                    throw new OperationCanceledException("File export was cancelled.");
+
                 int chunkLen = (int)Math.Min(CopyStreamChunkBytes, contiguousTotal - totalWritten);
                 byte[] chunk = RawDiskEngine.ReadBytes(disk, physCursor, chunkLen);
                 int actual = Math.Min(chunkLen, chunk.Length);
@@ -636,9 +548,6 @@ namespace WinParted.Core
             return totalWritten;
         }
 
-        /// <summary>
-        /// Searches a mounted volume recursively by case-insensitive filename or full-path substring.
-        /// </summary>
         public static List<VirtualFsNode> SearchVolume(MountedReadOnlyVolume vol, string query)
         {
             var results = new List<VirtualFsNode>();
@@ -649,7 +558,7 @@ namespace WinParted.Core
             if (needle.Length == 0) return results;
 
             SearchRecursive(vol.RootNode, needle, results, 0);
-            results.Sort((a, b) =>
+            results.Sort(delegate(VirtualFsNode a, VirtualFsNode b)
             {
                 if (a.IsDirectory != b.IsDirectory) return a.IsDirectory ? -1 : 1;
                 return string.Compare(a.FullPath, b.FullPath, StringComparison.OrdinalIgnoreCase);
@@ -672,9 +581,6 @@ namespace WinParted.Core
             }
         }
 
-        /// <summary>
-        /// Exports a file or entire directory subtree to the host Windows filesystem.
-        /// </summary>
         public static void ExportNodeToHost(
             DiskInfo disk, PartitionEntry part, VirtualFsNode node, string hostDestinationPath,
             out int filesCopied, out int foldersCreated, out long bytesCopied)
@@ -682,9 +588,6 @@ namespace WinParted.Core
             ExportNodeToHost(disk, part, node, hostDestinationPath, null, null, out filesCopied, out foldersCreated, out bytesCopied);
         }
 
-        /// <summary>
-        /// Exports a file or directory tree to the host with byte-level progress callbacks and cancellation support.
-        /// </summary>
         public static void ExportNodeToHost(
             DiskInfo disk,
             PartitionEntry part,
@@ -717,7 +620,7 @@ namespace WinParted.Core
                 if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent))
                     Directory.CreateDirectory(parent);
 
-                long written = StreamNodeToHostFile(disk, part, node, targetFile, 0, totalEstimatedBytes, onProgress);
+                long written = StreamNodeToHostFile(disk, part, node, targetFile, 0, totalEstimatedBytes, onProgress, isCancelled);
                 filesCopied = 1;
                 bytesCopied = written;
                 return;
@@ -749,20 +652,36 @@ namespace WinParted.Core
             string targetFile,
             long completedBeforeFile,
             long totalEstimatedBytes,
-            Action<long, long, string> onProgress)
+            Action<long, long, string> onProgress,
+            Func<bool> isCancelled)
         {
+            if (isCancelled != null && isCancelled())
+                throw new OperationCanceledException("Export to host was cancelled.");
+
             if (onProgress != null)
                 onProgress(completedBeforeFile, totalEstimatedBytes, fileNode.Name);
 
-            using (var fs = new FileStream(targetFile, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+            bool completedCleanly = false;
+            try
             {
-                long copied = CopyFileNodeToStream(disk, part, fileNode, fs, long.MaxValue, (doneInFile, fileTotal) =>
+                using (var fs = new FileStream(targetFile, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
                 {
-                    if (onProgress != null)
-                        onProgress(completedBeforeFile + doneInFile, Math.Max(totalEstimatedBytes, completedBeforeFile + fileTotal), fileNode.Name);
-                });
-                fs.Flush();
-                return copied;
+                    long copied = CopyFileNodeToStream(disk, part, fileNode, fs, long.MaxValue, delegate(long doneInFile, long fileTotal)
+                    {
+                        if (onProgress != null)
+                            onProgress(completedBeforeFile + doneInFile, Math.Max(totalEstimatedBytes, completedBeforeFile + fileTotal), fileNode.Name);
+                    }, isCancelled);
+                    fs.Flush();
+                    completedCleanly = true;
+                    return copied;
+                }
+            }
+            finally
+            {
+                if (!completedCleanly && File.Exists(targetFile))
+                {
+                    try { File.Delete(targetFile); } catch { }
+                }
             }
         }
 
@@ -801,7 +720,7 @@ namespace WinParted.Core
                 }
                 else
                 {
-                    long written = StreamNodeToHostFile(disk, part, child, Path.Combine(targetDir, safeChild), bytesCopied, totalEstimatedBytes, onProgress);
+                    long written = StreamNodeToHostFile(disk, part, child, Path.Combine(targetDir, safeChild), bytesCopied, totalEstimatedBytes, onProgress, isCancelled);
                     filesCopied++;
                     bytesCopied += written;
                 }
@@ -820,735 +739,21 @@ namespace WinParted.Core
         }
 
         // =========================================================================
-        // Experimental Read-Write Overlay API (WPRWOVL1 @ +0x20000, Payloads @ +0x24000+)
+        // 1. Ext2 / Ext3 / Ext4 Multi-Group, Sparse, Unwritten, Inline & Indirect Parser
         // =========================================================================
 
-        /// <summary>
-        /// Enables or disables the red-banner experimental write toggle on a mounted volume.
-        /// </summary>
-        public static void SetExperimentalWriteMode(MountedReadOnlyVolume vol, bool enabled)
+        private sealed class ExtSuperContext
         {
-            if (vol == null) throw new ArgumentNullException("vol");
-            vol.ExperimentalWriteEnabled = enabled;
+            public long BlockSize;
+            public uint FirstDataBlock;
+            public ulong TotalBlocks;
+            public uint InodesPerGroup;
+            public int InodeSize;
+            public int DescSize;
+            public bool Is64Bit;
+            public long GdtStartOffset;
         }
 
-        /// <summary>
-        /// Creates a directory inside the volume's persistent <c>WPRWOVL1</c> experimental overlay.
-        /// </summary>
-        public static VirtualFsNode CreateDirectoryOnVolume(
-            DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol, VirtualFsNode parentDir, string folderName)
-        {
-            EnsureExperimentalWriteAllowed(disk, part, vol);
-            string cleanName = SanitizeVolumeEntryName(folderName);
-            VirtualFsNode parent = ResolveTargetDir(vol, parentDir);
-            string fullPath = BuildChildPath(parent.FullPath, cleanName);
-
-            VirtualFsNode existing = FindChildByName(parent, cleanName);
-            if (existing != null)
-            {
-                if (!existing.IsDirectory)
-                    throw new IOException("A file with that name already exists: " + fullPath);
-                return existing;
-            }
-
-            DateTime now = DateTime.UtcNow;
-            var dirNode = new VirtualFsNode
-            {
-                Name = cleanName,
-                FullPath = fullPath,
-                IsDirectory = true,
-                SizeBytes = 0,
-                InodeOrObjectId = NextOverlayInodeId(vol),
-                PermissionsString = "drwxr-xr-x",
-                ModifiedUtc = now
-            };
-            parent.Children.Add(dirNode);
-            SortAndAssignPaths(parent, parent.FullPath);
-
-            UpsertOverlayRecord(vol, new OverlayRecord
-            {
-                Op = 1,
-                IsDirectory = true,
-                RelDataOffset = 0,
-                DataLength = 0,
-                ModifiedUtcTicks = now.Ticks,
-                FullPath = fullPath
-            });
-            SaveExperimentalOverlay(disk, part, vol);
-            return dirNode;
-        }
-
-        /// <summary>
-        /// Writes raw bytes as a new or overwritten file into the experimental overlay.
-        /// </summary>
-        public static VirtualFsNode WriteFileToVolume(
-            DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol, VirtualFsNode targetDir, string fileName, byte[] data)
-        {
-            EnsureExperimentalWriteAllowed(disk, part, vol);
-            var node = WriteFileInternal(disk, part, vol, ResolveTargetDir(vol, targetDir), fileName, data ?? new byte[0]);
-            SaveExperimentalOverlay(disk, part, vol);
-            return node;
-        }
-
-        /// <summary>
-        /// Copies a single file from the host OS into the mounted partition's experimental overlay.
-        /// </summary>
-        public static VirtualFsNode WriteHostFileToVolume(
-            DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol, VirtualFsNode targetDir, string hostFilePath)
-        {
-            if (string.IsNullOrEmpty(hostFilePath) || !File.Exists(hostFilePath))
-                throw new FileNotFoundException("Host file not found.", hostFilePath);
-
-            EnsureExperimentalWriteAllowed(disk, part, vol);
-            byte[] data = File.ReadAllBytes(hostFilePath);
-            var node = WriteFileInternal(disk, part, vol, ResolveTargetDir(vol, targetDir), Path.GetFileName(hostFilePath), data);
-            SaveExperimentalOverlay(disk, part, vol);
-            return node;
-        }
-
-        /// <summary>
-        /// Recursively copies a host directory and its files into the mounted partition's experimental overlay.
-        /// </summary>
-        public static VirtualFsNode WriteHostDirectoryToVolume(
-            DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol, VirtualFsNode targetDir, string hostDirPath,
-            out int filesWritten, out int foldersWritten)
-        {
-            filesWritten = 0;
-            foldersWritten = 0;
-            if (string.IsNullOrEmpty(hostDirPath) || !Directory.Exists(hostDirPath))
-                throw new DirectoryNotFoundException("Host folder not found: " + hostDirPath);
-
-            EnsureExperimentalWriteAllowed(disk, part, vol);
-            VirtualFsNode parent = ResolveTargetDir(vol, targetDir);
-            VirtualFsNode rootCreated = WriteHostDirectoryRecursive(disk, part, vol, parent, hostDirPath, ref filesWritten, ref foldersWritten, 0);
-            SaveExperimentalOverlay(disk, part, vol);
-            return rootCreated;
-        }
-
-        private static VirtualFsNode WriteHostDirectoryRecursive(
-            DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol, VirtualFsNode parentDir, string hostDirPath,
-            ref int filesWritten, ref int foldersWritten, int depth)
-        {
-            if (depth > 32) return parentDir;
-            string dirName = SanitizeVolumeEntryName(new DirectoryInfo(hostDirPath).Name);
-            VirtualFsNode dirNode = EnsureDirectoryChild(vol, parentDir, dirName);
-            foldersWritten++;
-
-            string[] subDirs = Directory.GetDirectories(hostDirPath);
-            for (int i = 0; i < subDirs.Length; i++)
-                WriteHostDirectoryRecursive(disk, part, vol, dirNode, subDirs[i], ref filesWritten, ref foldersWritten, depth + 1);
-
-            string[] files = Directory.GetFiles(hostDirPath);
-            for (int i = 0; i < files.Length; i++)
-            {
-                byte[] bytes = File.ReadAllBytes(files[i]);
-                WriteFileInternal(disk, part, vol, dirNode, Path.GetFileName(files[i]), bytes);
-                filesWritten++;
-            }
-
-            SortAndAssignPaths(dirNode, dirNode.FullPath);
-            return dirNode;
-        }
-
-        /// <summary>
-        /// Records a tombstone deletion (<c>Op = 2</c>) for a node in the experimental overlay.
-        /// </summary>
-        public static bool DeleteNodeFromVolume(
-            DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol, VirtualFsNode targetNode)
-        {
-            EnsureExperimentalWriteAllowed(disk, part, vol);
-            if (targetNode == null || vol.RootNode == null || ReferenceEquals(targetNode, vol.RootNode) || targetNode.FullPath == "/")
-                throw new InvalidOperationException("Cannot delete root directory.");
-
-            if (!RemoveNodeRecursive(vol.RootNode, targetNode))
-                return false;
-
-            UpsertOverlayRecord(vol, new OverlayRecord
-            {
-                Op = 2,
-                IsDirectory = targetNode.IsDirectory,
-                RelDataOffset = 0,
-                DataLength = 0,
-                ModifiedUtcTicks = DateTime.UtcNow.Ticks,
-                FullPath = targetNode.FullPath
-            });
-            SaveExperimentalOverlay(disk, part, vol);
-            return true;
-        }
-
-        private static VirtualFsNode WriteFileInternal(
-            DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol, VirtualFsNode parentDir, string fileName, byte[] data)
-        {
-            string cleanName = SanitizeVolumeEntryName(fileName);
-            string fullPath = BuildChildPath(parentDir.FullPath, cleanName);
-
-            long relDataOffset = 0;
-            if (data.Length > 0)
-            {
-                long tableRel = vol.OverlayTableRelOffset > 0 ? vol.OverlayTableRelOffset : 0x20000L;
-                long minDataRel = tableRel + 0x4000L;
-                if (vol.OverlayNextDataRelOffset < minDataRel)
-                    vol.OverlayNextDataRelOffset = minDataRel;
-
-                relDataOffset = ((vol.OverlayNextDataRelOffset + 4095L) / 4096L) * 4096L;
-                long alignedWriteLen = ((data.Length + 4095L) / 4096L) * 4096L;
-                if (part.StartingOffset + relDataOffset + alignedWriteLen > part.EndOffset)
-                    throw new IOException("Partition does not have enough overlay space remaining to write '" + cleanName + "'.");
-
-                byte[] sectorBuf = new byte[(int)alignedWriteLen];
-                Array.Copy(data, sectorBuf, data.Length);
-                WriteOverlayRegionBytes(disk, part, vol, ref relDataOffset, sectorBuf);
-                vol.OverlayNextDataRelOffset = relDataOffset + alignedWriteLen;
-            }
-
-            DateTime now = DateTime.UtcNow;
-            VirtualFsNode existing = FindChildByName(parentDir, cleanName);
-            if (existing != null)
-                parentDir.Children.Remove(existing);
-
-            string activeShadowPath = vol.OverlayUsingHostShadow ? GetHostShadowOverlayFilePath(disk, part) : null;
-            var fileNode = new VirtualFsNode
-            {
-                Name = cleanName,
-                FullPath = fullPath,
-                IsDirectory = false,
-                SizeBytes = data.Length,
-                InodeOrObjectId = NextOverlayInodeId(vol),
-                PermissionsString = "-rw-r--r--",
-                ModifiedUtc = now,
-                ContentOffset = (data.Length > 0 && !vol.OverlayUsingHostShadow) ? (part.StartingOffset + relDataOffset) : 0,
-                ContentLength = data.Length,
-                InlineContent = data.Length == 0 ? new byte[0] : null,
-                HostShadowFilePath = (data.Length > 0 && !string.IsNullOrEmpty(activeShadowPath)) ? activeShadowPath : null,
-                HostShadowOffset = relDataOffset
-            };
-            parentDir.Children.Add(fileNode);
-            SortAndAssignPaths(parentDir, parentDir.FullPath);
-
-            UpsertOverlayRecord(vol, new OverlayRecord
-            {
-                Op = 1,
-                IsDirectory = false,
-                RelDataOffset = relDataOffset,
-                DataLength = data.Length,
-                ModifiedUtcTicks = now.Ticks,
-                FullPath = fullPath
-            });
-            return fileNode;
-        }
-
-        private static void EnsureExperimentalWriteAllowed(DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol)
-        {
-            if (disk == null) throw new ArgumentNullException("disk");
-            if (part == null) throw new ArgumentNullException("part");
-            if (vol == null) throw new ArgumentNullException("vol");
-            if (!vol.ExperimentalWriteEnabled)
-                throw new InvalidOperationException("Volume is mounted strictly READ-ONLY. Enable the red 'Experimental Write' toggle first.");
-            if (part.PartitionLength < 0x40000L)
-                throw new IOException("Partition is too small (< 256 KiB) for experimental overlay writes.");
-        }
-
-        private static VirtualFsNode ResolveTargetDir(MountedReadOnlyVolume vol, VirtualFsNode targetDir)
-        {
-            if (targetDir != null && targetDir.IsDirectory) return targetDir;
-            return vol.RootNode;
-        }
-
-        private static string SanitizeVolumeEntryName(string name)
-        {
-            string trimmed = (name ?? string.Empty).Replace('\\', '_').Replace('/', '_').Trim();
-            if (string.IsNullOrEmpty(trimmed) || trimmed == "." || trimmed == "..")
-                throw new ArgumentException("Invalid file or folder name.");
-            return trimmed;
-        }
-
-        private static string BuildChildPath(string parentPath, string childName)
-        {
-            return (string.IsNullOrEmpty(parentPath) || parentPath == "/")
-                ? ("/" + childName)
-                : (parentPath.TrimEnd('/') + "/" + childName);
-        }
-
-        private static VirtualFsNode FindChildByName(VirtualFsNode parent, string name)
-        {
-            if (parent == null) return null;
-            foreach (var c in parent.Children)
-            {
-                if (string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase))
-                    return c;
-            }
-            return null;
-        }
-
-        private static bool RemoveNodeRecursive(VirtualFsNode current, VirtualFsNode target)
-        {
-            if (current == null) return false;
-            if (current.Children.Remove(target))
-                return true;
-            foreach (var c in current.Children)
-            {
-                if (c.IsDirectory && RemoveNodeRecursive(c, target))
-                    return true;
-            }
-            return false;
-        }
-
-        private static ulong NextOverlayInodeId(MountedReadOnlyVolume vol)
-        {
-            return 900000UL + (ulong)(vol.OverlayRecords != null ? vol.OverlayRecords.Count + 1 : 1);
-        }
-
-        private static VirtualFsNode EnsureDirectoryChild(MountedReadOnlyVolume vol, VirtualFsNode parentDir, string dirName)
-        {
-            VirtualFsNode existing = FindChildByName(parentDir, dirName);
-            if (existing != null)
-            {
-                if (!existing.IsDirectory)
-                    throw new IOException("Path conflict: file already exists at " + existing.FullPath);
-                return existing;
-            }
-
-            DateTime now = DateTime.UtcNow;
-            string fullPath = BuildChildPath(parentDir.FullPath, dirName);
-            var dirNode = new VirtualFsNode
-            {
-                Name = dirName,
-                FullPath = fullPath,
-                IsDirectory = true,
-                InodeOrObjectId = NextOverlayInodeId(vol),
-                PermissionsString = "drwxr-xr-x",
-                ModifiedUtc = now
-            };
-            parentDir.Children.Add(dirNode);
-            UpsertOverlayRecord(vol, new OverlayRecord
-            {
-                Op = 1,
-                IsDirectory = true,
-                RelDataOffset = 0,
-                DataLength = 0,
-                ModifiedUtcTicks = now.Ticks,
-                FullPath = fullPath
-            });
-            return dirNode;
-        }
-
-        private static void UpsertOverlayRecord(MountedReadOnlyVolume vol, OverlayRecord rec)
-        {
-            if (vol.OverlayRecords == null)
-                vol.OverlayRecords = new List<OverlayRecord>();
-            for (int i = vol.OverlayRecords.Count - 1; i >= 0; i--)
-            {
-                if (string.Equals(vol.OverlayRecords[i].FullPath, rec.FullPath, StringComparison.OrdinalIgnoreCase))
-                    vol.OverlayRecords.RemoveAt(i);
-            }
-            vol.OverlayRecords.Add(rec);
-        }
-
-        internal static string ShadowOverlayRootOverride;
-
-        internal static string GetHostShadowOverlayFilePath(DiskInfo disk, PartitionEntry part)
-        {
-            string baseDir = !string.IsNullOrEmpty(ShadowOverlayRootOverride)
-                ? ShadowOverlayRootOverride
-                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WinParted", "ExperimentalOverlays");
-            string identity = string.Format("{0}|{1}|{2}|{3}|{4}",
-                disk != null ? (disk.SerialNumber ?? string.Empty) : string.Empty,
-                disk != null ? (disk.Model ?? string.Empty) : string.Empty,
-                part != null ? part.StartingOffset : 0,
-                part != null ? part.PartitionLength : 0,
-                part != null ? (part.UUID ?? string.Empty) : string.Empty);
-            string hashHex = ComputeFnv1a64Hex(identity);
-            long startOff = part != null ? part.StartingOffset : 0;
-            int diskNum = disk != null ? disk.DiskNumber : 0;
-            return Path.Combine(baseDir, string.Format("ovl_d{0}_{1:X}_{2}.bin", diskNum, startOff, hashHex));
-        }
-
-        private static string ComputeFnv1a64Hex(string text)
-        {
-            byte[] bytes = Encoding.UTF8.GetBytes(text ?? string.Empty);
-            ulong hash = 14695981039346656037UL;
-            for (int i = 0; i < bytes.Length; i++)
-            {
-                hash ^= bytes[i];
-                hash *= 1099511628211UL;
-            }
-            return hash.ToString("X16");
-        }
-
-        internal static void WriteShadowRegionBytes(string shadowPath, long relOffset, byte[] data)
-        {
-            string dir = Path.GetDirectoryName(shadowPath);
-            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                Directory.CreateDirectory(dir);
-
-            using (var fs = new FileStream(shadowPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite))
-            {
-                long requiredLen = Math.Max(0x24000L, relOffset + data.Length);
-                if (fs.Length < requiredLen)
-                    fs.SetLength(requiredLen);
-                fs.Seek(relOffset, SeekOrigin.Begin);
-                fs.Write(data, 0, data.Length);
-                fs.Flush();
-            }
-        }
-
-        private static bool OverlapsOtherPartition(DiskInfo disk, PartitionEntry part, long relStart, long regionLength)
-        {
-            if (disk == null || disk.Partitions == null || part == null) return false;
-            long absStart = part.StartingOffset + relStart;
-            long absEnd = absStart + regionLength;
-            foreach (var other in disk.Partitions)
-            {
-                if (other == null || other.IsUnallocated || other.PartitionLength <= 0) continue;
-                if (other.StartingOffset == part.StartingOffset && other.PartitionLength == part.PartitionLength) continue;
-                if (other.StartingOffset < absEnd && other.EndOffset > absStart)
-                    return true;
-            }
-            return false;
-        }
-
-        /// <summary>
-        /// Returns ordered candidate relative offsets for the <c>WPRWOVL1</c> experimental overlay table,
-        /// preferring a non-overlapping tail region behind ISO9660/isohybrid images when <c>+0x20000</c>
-        /// would overlap an embedded sub-partition (e.g., ESP).
-        /// </summary>
-        private static long[] GetCandidateOverlayTableRelOffsets(DiskInfo disk, PartitionEntry part)
-        {
-            if (part == null) return new long[] { 0x20000L };
-            var list = new List<long>();
-            long headCand = 0x20000L;
-            long tailCand = -1;
-            if (part.PartitionLength >= 16L * 1048576L)
-                tailCand = ((part.PartitionLength - 8L * 1048576L) / 4096L) * 4096L;
-            else if (part.PartitionLength >= 2L * 1048576L)
-                tailCand = ((part.PartitionLength - 512L * 1024L) / 4096L) * 4096L;
-
-            bool headOverlaps = OverlapsOtherPartition(disk, part, headCand, 0xE0000L);
-            if (headOverlaps)
-            {
-                if (tailCand > headCand && !OverlapsOtherPartition(disk, part, tailCand, 0x40000L))
-                    list.Add(tailCand);
-                list.Add(headCand);
-                if (tailCand > headCand && !list.Contains(tailCand))
-                    list.Add(tailCand);
-            }
-            else
-            {
-                list.Add(headCand);
-                if (tailCand > headCand)
-                    list.Add(tailCand);
-            }
-            return list.ToArray();
-        }
-
-        private static void WriteOverlayRegionBytes(DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol, ref long relOffset, byte[] data)
-        {
-            if (disk.IsVirtualImage)
-            {
-                RawDiskEngine.WriteBytes(disk, part.StartingOffset + relOffset, data);
-                vol.OverlayDiskOffsetCommitted = true;
-                return;
-            }
-
-            long currentTableRel = vol.OverlayTableRelOffset > 0 ? vol.OverlayTableRelOffset : 0x20000L;
-            string shadowPath = GetHostShadowOverlayFilePath(disk, part);
-            if (!vol.OverlayUsingHostShadow)
-            {
-                try
-                {
-                    RawDiskEngine.WriteBytes(disk, part.StartingOffset + relOffset, data);
-                    vol.OverlayDiskOffsetCommitted = true;
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    if (!(ex is Win32Exception) && !(ex is UnauthorizedAccessException) && !(ex is IOException))
-                        throw;
-
-                    // Before falling back to a local host shadow file, try alternate non-overlapping on-disk offsets
-                    // when no previous on-disk overlay write has been committed yet (critical on isohybrid partitions).
-                    if (!vol.OverlayDiskOffsetCommitted)
-                    {
-                        long[] candidates = GetCandidateOverlayTableRelOffsets(disk, part);
-                        long delta = relOffset - currentTableRel;
-                        for (int i = 0; i < candidates.Length; i++)
-                        {
-                            long altTableRel = candidates[i];
-                            if (altTableRel == currentTableRel) continue;
-                            long altRelOffset = altTableRel + delta;
-                            if (altRelOffset < 0 || part.StartingOffset + altRelOffset + data.Length > part.EndOffset)
-                                continue;
-                            try
-                            {
-                                RawDiskEngine.WriteBytes(disk, part.StartingOffset + altRelOffset, data);
-                                vol.OverlayTableRelOffset = altTableRel;
-                                vol.OverlayDiskOffsetCommitted = true;
-                                relOffset = altRelOffset;
-                                return;
-                            }
-                            catch
-                            {
-                            }
-                        }
-                    }
-
-                    vol.OverlayUsingHostShadow = true;
-                    vol.OverlayShadowMessage = "Host shadow overlay active (physical medium blocked raw write; stored locally on host).";
-                }
-            }
-
-            WriteShadowRegionBytes(shadowPath, relOffset, data);
-        }
-
-        /// <summary>
-        /// Serializes up to 16 KiB of <c>WPRWOVL1</c> overlay directory/file/tombstone records at the volume's
-        /// selected <c>OverlayTableRelOffset</c> (default <c>+0x20000</c> or non-overlapping tail region),
-        /// falling back to the host shadow overlay file on physical disks only if all on-disk offsets fail.
-        /// </summary>
-        private static void SaveExperimentalOverlay(DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol)
-        {
-            long tableRel = vol.OverlayTableRelOffset > 0 ? vol.OverlayTableRelOffset : 0x20000L;
-            const int tableSize = 16384; // 16 KiB table header
-            byte[] buf = new byte[tableSize];
-            Encoding.ASCII.GetBytes("WPRWOVL1").CopyTo(buf, 0);
-            BitConverter.GetBytes((ulong)Math.Max(tableRel + 0x4000L, vol.OverlayNextDataRelOffset)).CopyTo(buf, 8);
-
-            var records = vol.OverlayRecords ?? new List<OverlayRecord>();
-            int cursor = 20;
-            uint writtenCount = 0;
-
-            for (int i = 0; i < records.Count; i++)
-            {
-                var r = records[i];
-                byte[] pathBytes = Encoding.UTF8.GetBytes(r.FullPath ?? string.Empty);
-                int recLen = 28 + pathBytes.Length;
-                if (cursor + recLen > tableSize) break;
-
-                buf[cursor++] = r.Op;
-                buf[cursor++] = r.IsDirectory ? (byte)1 : (byte)0;
-                BitConverter.GetBytes(r.RelDataOffset).CopyTo(buf, cursor); cursor += 8;
-                BitConverter.GetBytes(r.DataLength).CopyTo(buf, cursor); cursor += 8;
-                BitConverter.GetBytes(r.ModifiedUtcTicks).CopyTo(buf, cursor); cursor += 8;
-                BitConverter.GetBytes((ushort)pathBytes.Length).CopyTo(buf, cursor); cursor += 2;
-                Array.Copy(pathBytes, 0, buf, cursor, pathBytes.Length); cursor += pathBytes.Length;
-                writtenCount++;
-            }
-
-            BitConverter.GetBytes(writtenCount).CopyTo(buf, 16);
-            WriteOverlayRegionBytes(disk, part, vol, ref tableRel, buf);
-        }
-
-        /// <summary>
-        /// Loads any persisted <c>WPRWOVL1</c> experimental write overlay from the partition on disk
-        /// (checking candidate table offsets, or from a physical partition's host shadow file if present)
-        /// and merges it onto the volume tree.
-        /// </summary>
-        internal static void LoadAndMergeExperimentalOverlay(DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol)
-        {
-            if (part.PartitionLength < 0x30000L || vol.RootNode == null) return;
-            try
-            {
-                byte[] table = null;
-                string activeShadowPath = null;
-
-                // 1. Prefer direct on-disk WPRWOVL1 table if present at any candidate offset
-                long[] candidates = GetCandidateOverlayTableRelOffsets(disk, part);
-                for (int c = 0; c < candidates.Length; c++)
-                {
-                    long cand = candidates[c];
-                    if (cand < 0 || part.StartingOffset + cand + 4096L > part.EndOffset)
-                        continue;
-                    try
-                    {
-                        byte[] probe = RawDiskEngine.ReadBytes(disk, part.StartingOffset + cand, 4096);
-                        if (probe.Length >= 20 && MatchesAscii(probe, 0, "WPRWOVL1"))
-                        {
-                            byte[] fullTable = RawDiskEngine.ReadBytes(disk, part.StartingOffset + cand, 16384);
-                            if (fullTable.Length >= 20 && MatchesAscii(fullTable, 0, "WPRWOVL1"))
-                            {
-                                table = fullTable;
-                                vol.OverlayTableRelOffset = cand;
-                                vol.OverlayDiskOffsetCommitted = true;
-                                break;
-                            }
-                        }
-                    }
-                    catch
-                    {
-                    }
-                }
-
-                // 2. Fall back to local host shadow overlay if no direct on-disk WPRWOVL1 table exists
-                if (table == null && !disk.IsVirtualImage)
-                {
-                    string shadowPath = GetHostShadowOverlayFilePath(disk, part);
-                    if (File.Exists(shadowPath))
-                    {
-                        using (var sfs = new FileStream(shadowPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                        {
-                            long[] shadowCandidates = candidates.Length > 0 ? candidates : new long[] { 0x20000L };
-                            for (int c = 0; c < shadowCandidates.Length; c++)
-                            {
-                                long sCand = shadowCandidates[c];
-                                if (sfs.Length >= sCand + 20)
-                                {
-                                    int toRead = (int)Math.Min(16384L, sfs.Length - sCand);
-                                    byte[] sTable = new byte[toRead];
-                                    sfs.Seek(sCand, SeekOrigin.Begin);
-                                    int n = sfs.Read(sTable, 0, toRead);
-                                    if (n >= 20 && MatchesAscii(sTable, 0, "WPRWOVL1"))
-                                    {
-                                        table = sTable;
-                                        activeShadowPath = shadowPath;
-                                        vol.OverlayTableRelOffset = sCand;
-                                        vol.OverlayUsingHostShadow = true;
-                                        vol.OverlayShadowMessage = "Host shadow overlay active (loaded local host overlay for physical partition).";
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (table == null)
-                    return;
-
-                ulong nextData = BitConverter.ToUInt64(table, 8);
-                long minDataRel = (vol.OverlayTableRelOffset > 0 ? vol.OverlayTableRelOffset : 0x20000L) + 0x4000L;
-                vol.OverlayNextDataRelOffset = (long)Math.Max((ulong)minDataRel, nextData);
-                uint recCount = BitConverter.ToUInt32(table, 16);
-
-                int cursor = 20;
-                for (uint i = 0; i < recCount && cursor + 28 <= table.Length; i++)
-                {
-                    byte op = table[cursor++];
-                    bool isDir = table[cursor++] != 0;
-                    long relOff = BitConverter.ToInt64(table, cursor); cursor += 8;
-                    long dataLen = BitConverter.ToInt64(table, cursor); cursor += 8;
-                    long ticks = BitConverter.ToInt64(table, cursor); cursor += 8;
-                    ushort pathLen = BitConverter.ToUInt16(table, cursor); cursor += 2;
-                    if (cursor + pathLen > table.Length) break;
-                    string fullPath = Encoding.UTF8.GetString(table, cursor, pathLen); cursor += pathLen;
-
-                    var rec = new OverlayRecord
-                    {
-                        Op = op,
-                        IsDirectory = isDir,
-                        RelDataOffset = relOff,
-                        DataLength = dataLen,
-                        ModifiedUtcTicks = ticks,
-                        FullPath = fullPath
-                    };
-                    UpsertOverlayRecord(vol, rec);
-
-                    if (op == 2)
-                    {
-                        var doomed = FindNodeByPath(vol.RootNode, fullPath);
-                        if (doomed != null && !ReferenceEquals(doomed, vol.RootNode))
-                            RemoveNodeRecursive(vol.RootNode, doomed);
-                    }
-                    else if (op == 1)
-                    {
-                        ApplyOverlayUpsertToTree(part, vol, rec, activeShadowPath);
-                    }
-                }
-
-                SortAndAssignPaths(vol.RootNode, "/");
-            }
-            catch
-            {
-            }
-        }
-
-        private static void ApplyOverlayUpsertToTree(PartitionEntry part, MountedReadOnlyVolume vol, OverlayRecord rec, string shadowFilePath)
-        {
-            if (string.IsNullOrEmpty(rec.FullPath) || rec.FullPath == "/") return;
-            string[] parts = rec.FullPath.Trim('/').Split(new char[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length == 0) return;
-
-            VirtualFsNode parent = vol.RootNode;
-            for (int i = 0; i < parts.Length - 1; i++)
-            {
-                VirtualFsNode sub = FindChildByName(parent, parts[i]);
-                if (sub == null)
-                {
-                    sub = new VirtualFsNode
-                    {
-                        Name = parts[i],
-                        FullPath = BuildChildPath(parent.FullPath, parts[i]),
-                        IsDirectory = true,
-                        PermissionsString = "drwxr-xr-x"
-                    };
-                    parent.Children.Add(sub);
-                }
-                if (!sub.IsDirectory) return;
-                parent = sub;
-            }
-
-            string leafName = parts[parts.Length - 1];
-            VirtualFsNode existing = FindChildByName(parent, leafName);
-            DateTime mtime = (rec.ModifiedUtcTicks > 0) ? new DateTime(rec.ModifiedUtcTicks, DateTimeKind.Utc) : DateTime.UtcNow;
-
-            if (rec.IsDirectory)
-            {
-                if (existing == null)
-                {
-                    parent.Children.Add(new VirtualFsNode
-                    {
-                        Name = leafName,
-                        FullPath = rec.FullPath,
-                        IsDirectory = true,
-                        InodeOrObjectId = NextOverlayInodeId(vol),
-                        PermissionsString = "drwxr-xr-x",
-                        ModifiedUtc = mtime
-                    });
-                }
-            }
-            else
-            {
-                if (existing != null)
-                    parent.Children.Remove(existing);
-                bool hasShadow = !string.IsNullOrEmpty(shadowFilePath) && rec.DataLength > 0 && rec.RelDataOffset > 0;
-                parent.Children.Add(new VirtualFsNode
-                {
-                    Name = leafName,
-                    FullPath = rec.FullPath,
-                    IsDirectory = false,
-                    SizeBytes = rec.DataLength,
-                    InodeOrObjectId = NextOverlayInodeId(vol),
-                    PermissionsString = "-rw-r--r--",
-                    ModifiedUtc = mtime,
-                    ContentOffset = (!hasShadow && rec.DataLength > 0 && rec.RelDataOffset > 0) ? (part.StartingOffset + rec.RelDataOffset) : 0,
-                    ContentLength = rec.DataLength,
-                    InlineContent = rec.DataLength == 0 ? new byte[0] : null,
-                    HostShadowFilePath = hasShadow ? shadowFilePath : null,
-                    HostShadowOffset = rec.RelDataOffset
-                });
-            }
-        }
-
-        private static VirtualFsNode FindNodeByPath(VirtualFsNode current, string fullPath)
-        {
-            if (current == null) return null;
-            if (string.Equals(current.FullPath, fullPath, StringComparison.OrdinalIgnoreCase))
-                return current;
-            foreach (var c in current.Children)
-            {
-                var found = FindNodeByPath(c, fullPath);
-                if (found != null) return found;
-            }
-            return null;
-        }
-
-        // =========================================================================
-        // Native Filesystem Parsers
-        // =========================================================================
-
-        /// <summary>
-        /// Parses an Ext2/Ext3/Ext4 superblock (<c>0xEF53</c>), Block Group 0 Descriptor, and root inode 2,
-        /// supporting both legacy direct/indirect blocks and Ext4 extent trees (<c>0xF30A</c>).
-        /// </summary>
         private static void ParseExtVolume(DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol)
         {
             byte[] sb = RawDiskEngine.ReadBytes(disk, part.StartingOffset + 1024, 1024);
@@ -1558,135 +763,306 @@ namespace WinParted.Core
             uint sLogBlock = BitConverter.ToUInt32(sb, 0x18);
             long blockSize = 1024L << (int)Math.Min(6, sLogBlock);
             uint sFirstDataBlock = BitConverter.ToUInt32(sb, 0x14);
-            uint blocksCount = BitConverter.ToUInt32(sb, 0x04);
-            uint freeBlocks = BitConverter.ToUInt32(sb, 0x0C);
+            ulong blocksLo = BitConverter.ToUInt32(sb, 0x04);
+            ulong freeLo = BitConverter.ToUInt32(sb, 0x0C);
+            uint inodesPerGroup = BitConverter.ToUInt32(sb, 0x28);
             uint revLevel = BitConverter.ToUInt32(sb, 0x4C);
+            uint featIncompat = BitConverter.ToUInt32(sb, 0x60);
+            bool is64Bit = (featIncompat & 0x80u) != 0;
+
+            ulong blocksCount = is64Bit ? (((ulong)BitConverter.ToUInt32(sb, 0x150) << 32) | blocksLo) : blocksLo;
+            ulong freeBlocks = is64Bit ? (((ulong)BitConverter.ToUInt32(sb, 0x158) << 32) | freeLo) : freeLo;
             int inodeSize = (revLevel >= 1) ? Math.Max(128, (int)BitConverter.ToUInt16(sb, 0x58)) : 128;
+            ushort rawDescSize = BitConverter.ToUInt16(sb, 0xFE);
+            int descSize = (is64Bit && rawDescSize >= 64) ? (int)rawDescSize : 32;
+
+            if (inodesPerGroup == 0)
+                throw new InvalidDataException("Ext superblock reports s_inodes_per_group == 0.");
+
+            long gdtStartBlock = (blockSize == 1024L) ? 2L : 1L;
+            if (sFirstDataBlock > 0 && blockSize == 1024L)
+                gdtStartBlock = (long)sFirstDataBlock + 1L;
+
+            var ctx = new ExtSuperContext
+            {
+                BlockSize = blockSize,
+                FirstDataBlock = sFirstDataBlock,
+                TotalBlocks = blocksCount,
+                InodesPerGroup = inodesPerGroup,
+                InodeSize = inodeSize,
+                DescSize = descSize,
+                Is64Bit = is64Bit,
+                GdtStartOffset = part.StartingOffset + gdtStartBlock * blockSize
+            };
 
             vol.BlockSize = blockSize;
+            vol.TotalBlocks = (long)blocksCount;
+            vol.FreeBlocks = (long)Math.Min(blocksCount, freeBlocks);
             vol.SuperblockSummary = string.Format(
-                "{0} | BlockSize={1} B | Blocks={2:N0} (Free={3:N0}) | InodeSize={4} B | Rev={5}",
-                FileSystemColors.GetDisplayName(part.FileSystem), blockSize, blocksCount, freeBlocks, inodeSize, revLevel);
+                "{0} | BlockSize={1} B | Blocks={2:N0} (Free={3:N0}) | InodeSize={4} B | DescSize={5} B",
+                FileSystemColors.GetDisplayName(part.FileSystem), blockSize, blocksCount, freeBlocks, inodeSize, descSize);
 
-            long bgdtOffset = part.StartingOffset + (long)(sFirstDataBlock + 1) * blockSize;
-            byte[] bgd = RawDiskEngine.ReadBytes(disk, bgdtOffset, 64);
-            uint inodeTableBlock = bgd.Length >= 12 ? BitConverter.ToUInt32(bgd, 8) : 0;
+            var visited = new HashSet<uint>();
+            var root = ReadExtDirectoryNode(disk, part, ctx, 2u, "/", "/", visited, 0);
+            if (root == null)
+                throw new InvalidDataException("Unable to read Ext root inode #2.");
 
-            if (inodeTableBlock > 0 && inodeTableBlock < blocksCount)
-            {
-                var visited = new HashSet<uint>();
-                var root = ReadExtDirectoryNode(disk, part, vol, blockSize, inodeTableBlock, inodeSize, 2u, "/", "/", visited, 0);
-                if (root != null && root.Children.Count > 0)
-                {
-                    vol.RootNode = root;
-                    return;
-                }
-            }
+            SortAndAssignPaths(root, "/");
+            vol.RootNode = root;
+        }
 
-            // Fallback metadata-only tree if partition was created without populated inode table
-            vol.RootNode = BuildSuperblockOnlyTree(part, vol, RawDiskEngine.ReadBytes(disk, part.StartingOffset, (int)Math.Min(4096, part.PartitionLength)));
+        private static byte[] ReadExtInodeBytes(DiskInfo disk, PartitionEntry part, ExtSuperContext ctx, uint inodeNum)
+        {
+            if (inodeNum == 0 || ctx.InodesPerGroup == 0)
+                return new byte[0];
+
+            uint group = (inodeNum - 1u) / ctx.InodesPerGroup;
+            uint indexInGroup = (inodeNum - 1u) % ctx.InodesPerGroup;
+
+            long gdOff = ctx.GdtStartOffset + (long)group * ctx.DescSize;
+            if (gdOff < part.StartingOffset || gdOff + ctx.DescSize > part.EndOffset)
+                return new byte[0];
+
+            byte[] gd = RawDiskEngine.ReadBytes(disk, gdOff, ctx.DescSize);
+            if (gd.Length < 32)
+                return new byte[0];
+
+            ulong inodeTableBlock = BitConverter.ToUInt32(gd, 8);
+            if (ctx.Is64Bit && ctx.DescSize >= 64 && gd.Length >= 44)
+                inodeTableBlock |= ((ulong)BitConverter.ToUInt32(gd, 40) << 32);
+
+            if (inodeTableBlock == 0 || (ctx.TotalBlocks > 0 && inodeTableBlock >= ctx.TotalBlocks))
+                return new byte[0];
+
+            long inodeOff = part.StartingOffset + (long)(inodeTableBlock * (ulong)ctx.BlockSize) + (long)indexInGroup * ctx.InodeSize;
+            if (inodeOff < part.StartingOffset || inodeOff + ctx.InodeSize > part.EndOffset)
+                return new byte[0];
+
+            return RawDiskEngine.ReadBytes(disk, inodeOff, ctx.InodeSize);
         }
 
         private static VirtualFsNode ReadExtDirectoryNode(
-            DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol,
-            long blockSize, uint inodeTableBlock, int inodeSize,
+            DiskInfo disk, PartitionEntry part, ExtSuperContext ctx,
             uint inodeNum, string name, string fullPath, HashSet<uint> visited, int depth)
         {
-            if (depth > 16 || !visited.Add(inodeNum))
+            if (depth > 32 || !visited.Add(inodeNum))
                 return null;
 
-            byte[] inode = ReadExtInodeBytes(disk, part, blockSize, inodeTableBlock, inodeSize, inodeNum);
+            byte[] inode = ReadExtInodeBytes(disk, part, ctx, inodeNum);
             if (inode.Length < 128) return null;
 
             ushort mode = BitConverter.ToUInt16(inode, 0x00);
             uint mtime = BitConverter.ToUInt32(inode, 0x10);
             bool isDir = (mode & 0xF000) == 0x4000;
             if (!isDir)
-                return BuildExtFileNode(disk, part, blockSize, inode, inodeNum, name, fullPath);
+                return BuildExtFileNode(disk, part, ctx, inode, inodeNum, name, fullPath);
 
+            long dirSize = BitConverter.ToUInt32(inode, 0x04);
             var node = new VirtualFsNode
             {
                 Name = name,
                 FullPath = fullPath,
                 IsDirectory = true,
-                SizeBytes = BitConverter.ToUInt32(inode, 0x04),
+                SizeBytes = dirSize,
                 InodeOrObjectId = inodeNum,
                 PermissionsString = FormatUnixMode(mode),
                 ModifiedUtc = FromUnixSeconds(mtime)
             };
 
-            var dirExtents = ResolveExtExtents(disk, part, blockSize, inode);
+            uint flags = BitConverter.ToUInt32(inode, 0x20);
+            if ((flags & 0x10000000u) != 0) // EXT4_INLINE_DATA_FL directory
+            {
+                byte[] inlineDir = ExtractExt4InlineData(inode, dirSize);
+                if (inlineDir != null && inlineDir.Length >= 8)
+                {
+                    ParseExt4InlineDirEntries(disk, part, ctx, node, fullPath, inlineDir, visited, depth);
+                }
+                return node;
+            }
+
+            var dirExtents = ResolveExtExtents(disk, part, ctx.BlockSize, inode, dirSize);
             long dirBytesRead = 0;
-            const long MaxDirScanBytes = 2L * 1048576L;
+            const long MaxDirScanBytes = 8L * 1048576L;
 
             for (int ex = 0; ex < dirExtents.Count && dirBytesRead < MaxDirScanBytes; ex++)
             {
                 long extOff = dirExtents[ex].Key;
                 long extLen = dirExtents[ex].Value;
+                if (extOff < part.StartingOffset || extLen <= 0) continue;
+
                 long cursor = extOff;
                 long endOff = Math.Min(part.EndOffset, extOff + extLen);
 
                 while (cursor < endOff && dirBytesRead < MaxDirScanBytes)
                 {
-                    int blkLen = (int)Math.Min(blockSize, endOff - cursor);
+                    int blkLen = (int)Math.Min(ctx.BlockSize, endOff - cursor);
                     if (blkLen < 12) break;
                     byte[] dirBlock = RawDiskEngine.ReadBytes(disk, cursor, blkLen);
                     dirBytesRead += blkLen;
                     cursor += blkLen;
 
-                    int pos = 0;
-                    while (pos + 8 <= dirBlock.Length)
-                    {
-                        uint childInode = BitConverter.ToUInt32(dirBlock, pos + 0);
-                        ushort recLen = BitConverter.ToUInt16(dirBlock, pos + 4);
-                        byte nameLen = dirBlock[pos + 6];
-                        byte fileType = dirBlock[pos + 7];
-                        if (recLen < 8 || pos + recLen > dirBlock.Length) break;
-
-                        if (childInode != 0 && nameLen > 0 && pos + 8 + nameLen <= dirBlock.Length)
-                        {
-                            string childName = Encoding.UTF8.GetString(dirBlock, pos + 8, nameLen);
-                            if (childName != "." && childName != "..")
-                            {
-                                string childPath = fullPath == "/" ? "/" + childName : fullPath + "/" + childName;
-                                byte[] childInodeBytes = ReadExtInodeBytes(disk, part, blockSize, inodeTableBlock, inodeSize, childInode);
-                                bool childIsDir = childInodeBytes.Length >= 2
-                                    ? ((BitConverter.ToUInt16(childInodeBytes, 0) & 0xF000) == 0x4000)
-                                    : (fileType == 2);
-
-                                if (childIsDir)
-                                {
-                                    var sub = ReadExtDirectoryNode(disk, part, vol, blockSize, inodeTableBlock, inodeSize, childInode, childName, childPath, visited, depth + 1);
-                                    if (sub != null) node.Children.Add(sub);
-                                }
-                                else if (childInodeBytes.Length >= 128)
-                                {
-                                    var fileNode = BuildExtFileNode(disk, part, blockSize, childInodeBytes, childInode, childName, childPath);
-                                    if (fileNode != null) node.Children.Add(fileNode);
-                                }
-                            }
-                        }
-                        pos += recLen;
-                    }
+                    ParseExtDirBlockEntries(disk, part, ctx, node, fullPath, dirBlock, 0, dirBlock.Length, visited, depth);
                 }
             }
 
             return node;
         }
 
+        private static void ParseExt4InlineDirEntries(
+            DiskInfo disk, PartitionEntry part, ExtSuperContext ctx,
+            VirtualFsNode parentNode, string fullPath, byte[] inlineBuf, HashSet<uint> visited, int depth)
+        {
+            // In ext4 inline directories, bytes [0..3] are parent ino, followed by standard dir_entry_2 records at offset 4
+            if (inlineBuf.Length > 4)
+                ParseExtDirBlockEntries(disk, part, ctx, parentNode, fullPath, inlineBuf, 4, inlineBuf.Length, visited, depth);
+        }
+
+        private static void ParseExtDirBlockEntries(
+            DiskInfo disk, PartitionEntry part, ExtSuperContext ctx,
+            VirtualFsNode node, string fullPath, byte[] dirBlock, int startPos, int endPos,
+            HashSet<uint> visited, int depth)
+        {
+            int pos = startPos;
+            while (pos + 8 <= endPos)
+            {
+                uint childInode = BitConverter.ToUInt32(dirBlock, pos + 0);
+                ushort recLen = BitConverter.ToUInt16(dirBlock, pos + 4);
+                byte nameLen = dirBlock[pos + 6];
+                byte fileType = dirBlock[pos + 7];
+                if (recLen < 8 || pos + recLen > endPos) break;
+
+                // Skip EXT4_FT_DIR_CSUM (0xDE) metadata_csum directory tail entry
+                if (fileType == 0xDE)
+                {
+                    pos += recLen;
+                    continue;
+                }
+
+                if (childInode != 0 && nameLen > 0 && pos + 8 + nameLen <= endPos)
+                {
+                    string childName = Encoding.UTF8.GetString(dirBlock, pos + 8, nameLen);
+                    if (childName != "." && childName != "..")
+                    {
+                        string childPath = fullPath == "/" ? "/" + childName : fullPath + "/" + childName;
+                        byte[] childInodeBytes = ReadExtInodeBytes(disk, part, ctx, childInode);
+                        if (childInodeBytes.Length >= 128)
+                        {
+                            bool childIsDir = (BitConverter.ToUInt16(childInodeBytes, 0) & 0xF000) == 0x4000;
+                            if (childIsDir)
+                            {
+                                var sub = ReadExtDirectoryNode(disk, part, ctx, childInode, childName, childPath, visited, depth + 1);
+                                if (sub != null) node.Children.Add(sub);
+                            }
+                            else
+                            {
+                                var fileNode = BuildExtFileNode(disk, part, ctx, childInodeBytes, childInode, childName, childPath);
+                                if (fileNode != null) node.Children.Add(fileNode);
+                            }
+                        }
+                    }
+                }
+                pos += recLen;
+            }
+        }
+
+        private static byte[] ExtractExt4InlineData(byte[] inode, long fullSize)
+        {
+            if (fullSize <= 0) return new byte[0];
+            int inlineCap = (int)Math.Min(fullSize, 256L);
+            using (var ms = new MemoryStream(inlineCap))
+            {
+                int firstChunk = (int)Math.Min(fullSize, 60L);
+                if (inode.Length >= 0x28 + firstChunk)
+                    ms.Write(inode, 0x28, firstChunk);
+
+                if (fullSize > 60L && inode.Length > 132)
+                {
+                    ushort extraIsize = BitConverter.ToUInt16(inode, 128);
+                    int xattrBase = 128 + extraIsize;
+                    if (xattrBase + 4 <= inode.Length && BitConverter.ToUInt32(inode, xattrBase) == 0xEA020000u)
+                    {
+                        int entryAreaStart = xattrBase + 4;
+                        int cur = entryAreaStart;
+                        while (cur + 16 <= inode.Length)
+                        {
+                            byte eNameLen = inode[cur];
+                            byte eNameIndex = inode[cur + 1];
+                            ushort eValOff = BitConverter.ToUInt16(inode, cur + 2);
+                            uint eValSize = BitConverter.ToUInt32(inode, cur + 8);
+                            if (eNameLen == 0 && eNameIndex == 0 && eValOff == 0 && eValSize == 0)
+                                break;
+                            if (cur + 16 + eNameLen > inode.Length) break;
+
+                            string eName = Encoding.ASCII.GetString(inode, cur + 16, eNameLen);
+                            // EXT4_XATTR_INDEX_SYSTEM == 7, name == "data"
+                            if (eNameIndex == 7 && eName == "data" && eValSize > 0)
+                            {
+                                int absValOff = entryAreaStart + eValOff;
+                                int remNeed = (int)Math.Min(fullSize - ms.Length, (long)eValSize);
+                                if (absValOff >= entryAreaStart && absValOff + remNeed <= inode.Length && remNeed > 0)
+                                    ms.Write(inode, absValOff, remNeed);
+                                break;
+                            }
+                            cur += (16 + eNameLen + 3) & ~3;
+                        }
+                    }
+                }
+                return ms.ToArray();
+            }
+        }
+
         private static VirtualFsNode BuildExtFileNode(
-            DiskInfo disk, PartitionEntry part, long blockSize,
+            DiskInfo disk, PartitionEntry part, ExtSuperContext ctx,
             byte[] inode, uint inodeNum, string name, string fullPath)
         {
             ushort mode = BitConverter.ToUInt16(inode, 0x00);
             uint sizeLo = BitConverter.ToUInt32(inode, 0x04);
-            uint sizeHi = (inode.Length >= 0x70 && (mode & 0xF000) == 0x8000)
-                ? BitConverter.ToUInt32(inode, 0x6C)
-                : 0u;
+            bool isRegFile = (mode & 0xF000) == 0x8000;
+            bool isSymlink = (mode & 0xF000) == 0xA000;
+            uint sizeHi = (inode.Length >= 0x70 && isRegFile) ? BitConverter.ToUInt32(inode, 0x6C) : 0u;
             long fullSize = ((long)sizeHi << 32) | sizeLo;
             uint mtime = BitConverter.ToUInt32(inode, 0x10);
-            var extents = ResolveExtExtents(disk, part, blockSize, inode);
+            uint flags = BitConverter.ToUInt32(inode, 0x20);
+            uint blocksLo = BitConverter.ToUInt32(inode, 0x1C);
 
+            string perm = isSymlink ? ("l" + FormatUnixMode(mode).Substring(1)) : FormatUnixMode(mode);
+
+            // 1. EXT4_INLINE_DATA_FL (0x10000000)
+            if ((flags & 0x10000000u) != 0)
+            {
+                byte[] inl = ExtractExt4InlineData(inode, fullSize);
+                return new VirtualFsNode
+                {
+                    Name = name,
+                    FullPath = fullPath,
+                    IsDirectory = false,
+                    SizeBytes = inl.Length,
+                    InodeOrObjectId = inodeNum,
+                    PermissionsString = perm,
+                    ModifiedUtc = FromUnixSeconds(mtime),
+                    InlineContent = inl
+                };
+            }
+
+            // 2. Fast symlink stored directly inside i_block[0..14] (<= 60 bytes, no data blocks)
+            if (isSymlink && fullSize > 0 && fullSize <= 60 && blocksLo == 0 && BitConverter.ToUInt16(inode, 0x28) != 0xF30A)
+            {
+                byte[] sym = new byte[(int)fullSize];
+                Array.Copy(inode, 0x28, sym, 0, (int)fullSize);
+                return new VirtualFsNode
+                {
+                    Name = name,
+                    FullPath = fullPath,
+                    IsDirectory = false,
+                    SizeBytes = fullSize,
+                    InodeOrObjectId = inodeNum,
+                    PermissionsString = perm,
+                    ModifiedUtc = FromUnixSeconds(mtime),
+                    InlineContent = sym
+                };
+            }
+
+            var extents = ResolveExtExtents(disk, part, ctx.BlockSize, inode, fullSize);
             return new VirtualFsNode
             {
                 Name = name,
@@ -1694,77 +1070,112 @@ namespace WinParted.Core
                 IsDirectory = false,
                 SizeBytes = fullSize,
                 InodeOrObjectId = inodeNum,
-                PermissionsString = FormatUnixMode(mode),
+                PermissionsString = perm,
                 ModifiedUtc = FromUnixSeconds(mtime),
-                ContentOffset = extents.Count > 0 ? extents[0].Key : 0,
-                ContentLength = extents.Count > 0 ? fullSize : 0,
-                ContentExtents = extents.Count > 0 ? extents : null
+                ContentOffset = (extents.Count > 0 && extents[0].Key >= 0) ? extents[0].Key : 0,
+                ContentLength = fullSize,
+                ContentExtents = extents.Count > 0 ? extents : null,
+                InlineContent = fullSize == 0 ? new byte[0] : null
             };
         }
 
-        private static byte[] ReadExtInodeBytes(DiskInfo disk, PartitionEntry part, long blockSize, uint inodeTableBlock, int inodeSize, uint inodeNum)
-        {
-            if (inodeNum == 0) return new byte[0];
-            long offset = part.StartingOffset + (long)inodeTableBlock * blockSize + (long)(inodeNum - 1) * inodeSize;
-            if (offset < part.StartingOffset || offset + inodeSize > part.EndOffset)
-                return new byte[0];
-            return RawDiskEngine.ReadBytes(disk, offset, inodeSize);
-        }
-
-        private static List<KeyValuePair<long, long>> ResolveExtExtents(DiskInfo disk, PartitionEntry part, long blockSize, byte[] inode)
+        private static List<KeyValuePair<long, long>> ResolveExtExtents(DiskInfo disk, PartitionEntry part, long blockSize, byte[] inode, long logicalFileSize)
         {
             var result = new List<KeyValuePair<long, long>>();
-            if (inode == null || inode.Length < 100 || blockSize <= 0) return result;
+            if (inode == null || inode.Length < 100 || blockSize <= 0 || logicalFileSize <= 0) return result;
 
             uint flags = BitConverter.ToUInt32(inode, 0x20);
             ushort magic = BitConverter.ToUInt16(inode, 0x28);
             bool usesExtents = (flags & 0x80000u) != 0 || magic == 0xF30A;
+            long totalLogicalBlocks = (logicalFileSize + blockSize - 1L) / blockSize;
 
             if (usesExtents && magic == 0xF30A)
             {
-                ParseExt4ExtentNode(disk, part, blockSize, inode, 0x28, Math.Min(inode.Length, 0x64), result, 0);
+                long logicalBlockCursor = 0;
+                ParseExt4ExtentNode(disk, part, blockSize, inode, 0x28, Math.Min(inode.Length, 0x64), result, ref logicalBlockCursor, 0);
+                if (logicalBlockCursor < totalLogicalBlocks)
+                {
+                    result.Add(new KeyValuePair<long, long>(-1L, (totalLogicalBlocks - logicalBlockCursor) * blockSize));
+                }
                 return CoalesceExtents(result);
             }
 
-            // Legacy direct blocks i_block[0..11]
-            for (int i = 0; i < 12 && 0x28 + (i + 1) * 4 <= inode.Length; i++)
+            // Legacy block map: direct [0..11], single indirect [12], double indirect [13], triple indirect [14]
+            long blocksRemaining = totalLogicalBlocks;
+            for (int i = 0; i < 12 && blocksRemaining > 0 && 0x28 + (i + 1) * 4 <= inode.Length; i++)
             {
                 uint blk = BitConverter.ToUInt32(inode, 0x28 + i * 4);
-                if (blk == 0) continue;
-                long extOff = part.StartingOffset + (long)blk * blockSize;
-                if (extOff >= part.StartingOffset && extOff < part.EndOffset)
-                    result.Add(new KeyValuePair<long, long>(extOff, Math.Min(blockSize, part.EndOffset - extOff)));
+                AppendLegacyExtBlock(part, blockSize, blk, result);
+                blocksRemaining--;
             }
 
-            // Single indirect block i_block[12]
-            if (0x28 + 13 * 4 <= inode.Length)
-            {
-                uint indBlk = BitConverter.ToUInt32(inode, 0x28 + 12 * 4);
-                if (indBlk > 0)
-                {
-                    long indOff = part.StartingOffset + (long)indBlk * blockSize;
-                    if (indOff >= part.StartingOffset && indOff + 4 <= part.EndOffset)
-                    {
-                        byte[] indBuf = RawDiskEngine.ReadBytes(disk, indOff, (int)Math.Min(blockSize, part.EndOffset - indOff));
-                        for (int p = 0; p + 4 <= indBuf.Length; p += 4)
-                        {
-                            uint blk = BitConverter.ToUInt32(indBuf, p);
-                            if (blk == 0) continue;
-                            long extOff = part.StartingOffset + (long)blk * blockSize;
-                            if (extOff >= part.StartingOffset && extOff < part.EndOffset)
-                                result.Add(new KeyValuePair<long, long>(extOff, Math.Min(blockSize, part.EndOffset - extOff)));
-                        }
-                    }
-                }
-            }
+            if (blocksRemaining > 0 && 0x28 + 13 * 4 <= inode.Length)
+                ReadExtIndirectLevel(disk, part, blockSize, BitConverter.ToUInt32(inode, 0x28 + 12 * 4), 1, ref blocksRemaining, result);
+
+            if (blocksRemaining > 0 && 0x28 + 14 * 4 <= inode.Length)
+                ReadExtIndirectLevel(disk, part, blockSize, BitConverter.ToUInt32(inode, 0x28 + 13 * 4), 2, ref blocksRemaining, result);
+
+            if (blocksRemaining > 0 && 0x28 + 15 * 4 <= inode.Length)
+                ReadExtIndirectLevel(disk, part, blockSize, BitConverter.ToUInt32(inode, 0x28 + 14 * 4), 3, ref blocksRemaining, result);
 
             return CoalesceExtents(result);
+        }
+
+        private static void AppendLegacyExtBlock(PartitionEntry part, long blockSize, uint blk, List<KeyValuePair<long, long>> result)
+        {
+            if (blk == 0)
+            {
+                result.Add(new KeyValuePair<long, long>(-1L, blockSize));
+                return;
+            }
+            long extOff = part.StartingOffset + (long)blk * blockSize;
+            if (extOff >= part.StartingOffset && extOff < part.EndOffset)
+                result.Add(new KeyValuePair<long, long>(extOff, Math.Min(blockSize, part.EndOffset - extOff)));
+        }
+
+        private static void ReadExtIndirectLevel(
+            DiskInfo disk, PartitionEntry part, long blockSize, uint ptrBlock, int level,
+            ref long blocksRemaining, List<KeyValuePair<long, long>> result)
+        {
+            if (blocksRemaining <= 0 || level < 1 || level > 3) return;
+            long ptrsPerBlock = blockSize / 4L;
+
+            if (ptrBlock == 0)
+            {
+                long spanBlocks = ptrsPerBlock;
+                if (level == 2) spanBlocks = ptrsPerBlock * ptrsPerBlock;
+                else if (level == 3) spanBlocks = ptrsPerBlock * ptrsPerBlock * ptrsPerBlock;
+
+                long holeBlocks = Math.Min(blocksRemaining, spanBlocks);
+                result.Add(new KeyValuePair<long, long>(-1L, holeBlocks * blockSize));
+                blocksRemaining -= holeBlocks;
+                return;
+            }
+
+            long indOff = part.StartingOffset + (long)ptrBlock * blockSize;
+            if (indOff < part.StartingOffset || indOff + blockSize > part.EndOffset)
+                return;
+
+            byte[] buf = RawDiskEngine.ReadBytes(disk, indOff, (int)blockSize);
+            for (int p = 0; p + 4 <= buf.Length && blocksRemaining > 0; p += 4)
+            {
+                uint childBlk = BitConverter.ToUInt32(buf, p);
+                if (level == 1)
+                {
+                    AppendLegacyExtBlock(part, blockSize, childBlk, result);
+                    blocksRemaining--;
+                }
+                else
+                {
+                    ReadExtIndirectLevel(disk, part, blockSize, childBlk, level - 1, ref blocksRemaining, result);
+                }
+            }
         }
 
         private static void ParseExt4ExtentNode(
             DiskInfo disk, PartitionEntry part, long blockSize,
             byte[] buf, int offset, int maxLen,
-            List<KeyValuePair<long, long>> result, int depth)
+            List<KeyValuePair<long, long>> result, ref long logicalBlockCursor, int depth)
         {
             if (depth > 5 || offset + 12 > maxLen) return;
             if (BitConverter.ToUInt16(buf, offset) != 0xF30A) return;
@@ -1778,17 +1189,35 @@ namespace WinParted.Core
                 int rec = offset + 12 + i * 12;
                 if (ehDepth == 0)
                 {
+                    uint eeBlock = BitConverter.ToUInt32(buf, rec + 0);
                     ushort rawLen = BitConverter.ToUInt16(buf, rec + 4);
-                    uint extBlocks = rawLen > 32768 ? (uint)(rawLen - 32768) : rawLen;
+                    bool isUnwritten = rawLen > 32768;
+                    uint extBlocks = isUnwritten ? (uint)(rawLen - 32768) : rawLen;
                     ushort startHi = BitConverter.ToUInt16(buf, rec + 6);
                     uint startLo = BitConverter.ToUInt32(buf, rec + 8);
                     long physBlock = ((long)startHi << 32) | startLo;
-                    if (physBlock <= 0 || extBlocks == 0) continue;
+                    if (extBlocks == 0) continue;
 
-                    long extOff = part.StartingOffset + physBlock * blockSize;
-                    long extLen = (long)extBlocks * blockSize;
-                    if (extOff >= part.StartingOffset && extOff < part.EndOffset)
-                        result.Add(new KeyValuePair<long, long>(extOff, Math.Min(extLen, part.EndOffset - extOff)));
+                    if ((long)eeBlock > logicalBlockCursor)
+                    {
+                        long holeBlocks = (long)eeBlock - logicalBlockCursor;
+                        result.Add(new KeyValuePair<long, long>(-1L, holeBlocks * blockSize));
+                        logicalBlockCursor = eeBlock;
+                    }
+
+                    long extBytes = (long)extBlocks * blockSize;
+                    if (isUnwritten || physBlock <= 0)
+                    {
+                        // Uninitialized fallocate extent: MUST return zeros, never stale unallocated disk data!
+                        result.Add(new KeyValuePair<long, long>(-1L, extBytes));
+                    }
+                    else
+                    {
+                        long extOff = part.StartingOffset + physBlock * blockSize;
+                        if (extOff >= part.StartingOffset && extOff < part.EndOffset)
+                            result.Add(new KeyValuePair<long, long>(extOff, Math.Min(extBytes, part.EndOffset - extOff)));
+                    }
+                    logicalBlockCursor = (long)eeBlock + extBlocks;
                 }
                 else
                 {
@@ -1801,7 +1230,7 @@ namespace WinParted.Core
                     if (childOff < part.StartingOffset || childOff + 12 > part.EndOffset) continue;
 
                     byte[] childBuf = RawDiskEngine.ReadBytes(disk, childOff, (int)Math.Min(blockSize, part.EndOffset - childOff));
-                    ParseExt4ExtentNode(disk, part, blockSize, childBuf, 0, childBuf.Length, result, depth + 1);
+                    ParseExt4ExtentNode(disk, part, blockSize, childBuf, 0, childBuf.Length, result, ref logicalBlockCursor, depth + 1);
                 }
             }
         }
@@ -1825,13 +1254,17 @@ namespace WinParted.Core
             return merged;
         }
 
+        // =========================================================================
+        // 2. Apple HFS+ / HFSX (with decmpfs Zlib/LZVN/LZFSE) & Classic HFS ("BD")
+        // =========================================================================
+
         private struct HfsExtent
         {
             public uint StartBlock;
             public uint BlockCount;
         }
 
-        private class HfsCatalogItem
+        private sealed class HfsCatalogItem
         {
             public uint CnId;
             public uint ParentId;
@@ -1839,7 +1272,10 @@ namespace WinParted.Core
             public bool IsDir;
             public ulong SizeBytes;
             public ushort Mode;
+            public uint BsdFlags;
             public DateTime ModifiedUtc;
+            public ulong RsrcLogicalSize;
+            public List<HfsExtent> RsrcExtents;
             public List<KeyValuePair<long, long>> Extents = new List<KeyValuePair<long, long>>();
         }
 
@@ -1849,10 +1285,6 @@ namespace WinParted.Core
             public HfsExtent[] Extents;
         }
 
-        /// <summary>
-        /// Parses an Apple HFS+ or HFSX Volume Header (including HFS wrapper embedding), Extents Overflow
-        /// B-Tree, and Catalog B-Tree to reconstruct files, folders, fork extents, and resource paths.
-        /// </summary>
         private static void ParseHfsPlusVolume(DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol)
         {
             int headerReadLen = (int)Math.Min(131072L, part.PartitionLength);
@@ -1881,51 +1313,37 @@ namespace WinParted.Core
                 }
             }
 
-            if (vh != null && vh.Length >= 512 && (MatchesAscii(vh, 0, "H+") || MatchesAscii(vh, 0, "HX")))
+            if (vh == null || vh.Length < 512 || (!MatchesAscii(vh, 0, "H+") && !MatchesAscii(vh, 0, "HX")))
+                throw new InvalidDataException("Valid HFS+/HFSX Volume Header ('H+'/'HX') not found.");
+
+            bool isHfsx = MatchesAscii(vh, 0, "HX");
+            uint blockSize = ReadBE32(vh, 40);
+            if (blockSize < 512) blockSize = 4096;
+            uint totalBlocks = ReadBE32(vh, 44);
+            uint freeBlocks = ReadBE32(vh, 48);
+
+            vol.BlockSize = blockSize;
+            vol.TotalBlocks = totalBlocks;
+            vol.FreeBlocks = freeBlocks;
+
+            ulong extLogicalSize = ReadBE64(vh, 192);
+            var extExtents = ParseHfsExtents(vh, 208);
+
+            ulong catLogicalSize = ReadBE64(vh, 272);
+            var catExtents = ParseHfsExtents(vh, 288);
+
+            ulong attrLogicalSize = ReadBE64(vh, 352);
+            var attrExtents = ParseHfsExtents(vh, 368);
+
+            if (!TryParseHfsPlusCatalogBTree(
+                disk, part, vol, embedBase, blockSize,
+                catLogicalSize, catExtents,
+                extLogicalSize, extExtents,
+                attrLogicalSize, attrExtents,
+                isHfsx))
             {
-                bool isHfsx = MatchesAscii(vh, 0, "HX");
-                uint blockSize = ReadBE32(vh, 40);
-                if (blockSize == 0) blockSize = 4096;
-                uint totalBlocks = ReadBE32(vh, 44);
-                uint freeBlocks = ReadBE32(vh, 48);
-
-                vol.BlockSize = blockSize;
-                vol.TotalBlocks = totalBlocks;
-                vol.FreeBlocks = freeBlocks;
-
-                ulong extLogicalSize = ReadBE64(vh, 192);
-                var extExtents = ParseHfsExtents(vh, 208);
-
-                ulong catLogicalSize = ReadBE64(vh, 272);
-                var catExtents = ParseHfsExtents(vh, 288);
-
-                vol.SuperblockSummary = string.Format(
-                    "Apple {0} Volume Header | BlockSize={1} B | Blocks={2:N0} (Free={3:N0}) | Catalog={4} | Read-Only",
-                    isHfsx ? "HFSX" : "HFS+", blockSize, totalBlocks, freeBlocks, ByteFormatter.FormatBytes((long)catLogicalSize));
-
-                if (blockSize >= 512 && catLogicalSize >= 512 && catExtents[0].BlockCount > 0 && catExtents[0].StartBlock > 0)
-                {
-                    if (TryParseHfsPlusCatalogBTree(disk, part, vol, embedBase, blockSize, catLogicalSize, catExtents, extLogicalSize, extExtents, isHfsx))
-                        return;
-                }
+                throw new InvalidDataException("HFS+ Catalog B-Tree could not be parsed.");
             }
-            else
-            {
-                vol.SuperblockSummary = "Apple HFS+ / HFSX Volume Header (@ +1024 B) | Read-Only";
-            }
-
-            // Fallback to synthetic WPROFS01 catalog if present on test images
-            if (header.Length >= 0x3010 && MatchesAscii(header, 0x3000, "WPROFS01"))
-            {
-                var tree = ParseRoCatalogTree(header, 0x3000, part.StartingOffset);
-                if (tree != null)
-                {
-                    vol.RootNode = tree;
-                    return;
-                }
-            }
-
-            vol.RootNode = BuildSuperblockOnlyTree(part, vol, header);
         }
 
         private static HfsExtent[] ParseHfsExtents(byte[] buf, int offset)
@@ -1953,8 +1371,8 @@ namespace WinParted.Core
             byte[] output = new byte[length];
             int copied = 0;
             long logicalCursor = forkOffset;
-
             long extLogicalStart = 0;
+
             for (int i = 0; i < extents.Count && copied < length; i++)
             {
                 if (extents[i].BlockCount == 0) break;
@@ -1989,31 +1407,32 @@ namespace WinParted.Core
             return trimmed;
         }
 
-        private static Dictionary<uint, List<HfsOverflowRecord>> ParseHfsExtentsOverflowBTree(
+        private static void ParseHfsExtentsOverflowBTree(
             DiskInfo disk, PartitionEntry part, long embedBase,
-            uint blockSize, ulong extLogicalSize, HfsExtent[] extExtents)
+            uint blockSize, ulong extLogicalSize, HfsExtent[] extExtents,
+            out Dictionary<uint, List<HfsOverflowRecord>> dataOverflow,
+            out Dictionary<uint, List<HfsOverflowRecord>> rsrcOverflow)
         {
-            var map = new Dictionary<uint, List<HfsOverflowRecord>>();
+            dataOverflow = new Dictionary<uint, List<HfsOverflowRecord>>();
+            rsrcOverflow = new Dictionary<uint, List<HfsOverflowRecord>>();
             if (extLogicalSize < 512 || extExtents == null || extExtents.Length == 0 || extExtents[0].BlockCount == 0)
-                return map;
+                return;
 
             byte[] node0 = ReadHfsForkBytes(disk, part.StartingOffset, part.EndOffset, embedBase, blockSize, extExtents, 0, 512);
             if (node0.Length < 44 || (sbyte)node0[8] != 1)
-                return map;
+                return;
 
             uint leafRecords = ReadBE32(node0, 20);
             uint firstLeafNode = ReadBE32(node0, 24);
             ushort nodeSize = ReadBE16(node0, 32);
-
             if (leafRecords == 0 || firstLeafNode == 0 || nodeSize < 512 || (nodeSize & (nodeSize - 1)) != 0)
-                return map;
+                return;
 
             var visited = new HashSet<uint>();
             uint curNode = firstLeafNode;
             int nodesWalked = 0;
-            const int MaxExtLeafNodes = 4096;
 
-            while (curNode != 0 && nodesWalked < MaxExtLeafNodes)
+            while (curNode != 0 && nodesWalked < 4096)
             {
                 if (!visited.Add(curNode)) break;
                 long nodeOffset = (long)curNode * nodeSize;
@@ -2027,7 +1446,7 @@ namespace WinParted.Core
                 ushort numRecords = ReadBE16(nodeBuf, 10);
                 nodesWalked++;
 
-                if (kind == -1) // kBTLeafNode
+                if (kind == -1)
                 {
                     int offTableStart = nodeSize - 2 * (numRecords + 1);
                     for (int r = 0; r < numRecords; r++)
@@ -2043,8 +1462,6 @@ namespace WinParted.Core
                         if (keyLen < 10 || recOff + 2 + keyLen > nodeBuf.Length) continue;
 
                         byte forkType = nodeBuf[recOff + 2];
-                        if (forkType != 0) continue; // data fork only
-
                         uint fileId = ReadBE32(nodeBuf, recOff + 4);
                         uint startBlock = ReadBE32(nodeBuf, recOff + 8);
 
@@ -2052,11 +1469,14 @@ namespace WinParted.Core
                         if ((dataOff & 1) != 0) dataOff++;
                         if (dataOff + 64 > nodeBuf.Length) continue;
 
+                        var targetMap = (forkType == 0xFF) ? rsrcOverflow : (forkType == 0 ? dataOverflow : null);
+                        if (targetMap == null) continue;
+
                         List<HfsOverflowRecord> recList;
-                        if (!map.TryGetValue(fileId, out recList))
+                        if (!targetMap.TryGetValue(fileId, out recList))
                         {
                             recList = new List<HfsOverflowRecord>();
-                            map[fileId] = recList;
+                            targetMap[fileId] = recList;
                         }
                         recList.Add(new HfsOverflowRecord
                         {
@@ -2065,11 +1485,8 @@ namespace WinParted.Core
                         });
                     }
                 }
-
                 curNode = fLink;
             }
-
-            return map;
         }
 
         private static List<HfsExtent> CombineHfsDataExtents(
@@ -2091,7 +1508,7 @@ namespace WinParted.Core
             List<HfsOverflowRecord> overflowRecs;
             if (overflowMap != null && overflowMap.TryGetValue(fileId, out overflowRecs) && overflowRecs.Count > 0)
             {
-                overflowRecs.Sort((a, b) => a.StartBlock.CompareTo(b.StartBlock));
+                overflowRecs.Sort(delegate(HfsOverflowRecord a, HfsOverflowRecord b) { return a.StartBlock.CompareTo(b.StartBlock); });
                 for (int r = 0; r < overflowRecs.Count; r++)
                 {
                     var rec = overflowRecs[r];
@@ -2106,30 +1523,105 @@ namespace WinParted.Core
                     coveredBlocks = cursor;
                 }
             }
-
             return combined;
+        }
+
+        private static Dictionary<uint, byte[]> ParseHfsAttributesDecmpfs(
+            DiskInfo disk, PartitionEntry part, long embedBase,
+            uint blockSize, ulong attrLogicalSize, IList<HfsExtent> attrExtents)
+        {
+            var decmpfsByFileId = new Dictionary<uint, byte[]>();
+            if (attrLogicalSize < 512 || attrExtents == null || attrExtents.Count == 0 || attrExtents[0].BlockCount == 0)
+                return decmpfsByFileId;
+
+            byte[] node0 = ReadHfsForkBytes(disk, part.StartingOffset, part.EndOffset, embedBase, blockSize, attrExtents, 0, 512);
+            if (node0.Length < 44 || (sbyte)node0[8] != 1)
+                return decmpfsByFileId;
+
+            uint firstLeafNode = ReadBE32(node0, 24);
+            ushort nodeSize = ReadBE16(node0, 32);
+            if (firstLeafNode == 0 || nodeSize < 512 || (nodeSize & (nodeSize - 1)) != 0)
+                return decmpfsByFileId;
+
+            var visited = new HashSet<uint>();
+            uint curNode = firstLeafNode;
+            int walked = 0;
+
+            while (curNode != 0 && walked < 4096)
+            {
+                if (!visited.Add(curNode)) break;
+                long nodeOffset = (long)curNode * nodeSize;
+                if ((ulong)nodeOffset + nodeSize > attrLogicalSize) break;
+
+                byte[] nodeBuf = ReadHfsForkBytes(disk, part.StartingOffset, part.EndOffset, embedBase, blockSize, attrExtents, nodeOffset, nodeSize);
+                if (nodeBuf.Length < 14) break;
+
+                uint fLink = ReadBE32(nodeBuf, 0);
+                sbyte kind = (sbyte)nodeBuf[8];
+                ushort numRecords = ReadBE16(nodeBuf, 10);
+                walked++;
+
+                if (kind == -1)
+                {
+                    for (int r = 0; r < numRecords; r++)
+                    {
+                        int offPos = nodeSize - 2 * (r + 1);
+                        if (offPos < 14 || offPos + 2 > nodeBuf.Length) break;
+                        int recOff = ReadBE16(nodeBuf, offPos);
+                        if (recOff < 14 || recOff + 14 > nodeBuf.Length) continue;
+
+                        ushort keyLen = ReadBE16(nodeBuf, recOff);
+                        if (keyLen < 12 || recOff + 2 + keyLen > nodeBuf.Length) continue;
+
+                        uint fileId = ReadBE32(nodeBuf, recOff + 4);
+                        ushort attrNameLen = ReadBE16(nodeBuf, recOff + 12);
+                        if (recOff + 14 + attrNameLen * 2 > nodeBuf.Length) continue;
+                        string attrName = Encoding.BigEndianUnicode.GetString(nodeBuf, recOff + 14, attrNameLen * 2);
+                        if (attrName != "com.apple.decmpfs") continue;
+
+                        int valOff = recOff + 2 + keyLen;
+                        if ((valOff & 1) != 0) valOff++;
+                        if (valOff + 16 > nodeBuf.Length) continue;
+
+                        uint recType = ReadBE32(nodeBuf, valOff);
+                        if (recType == 0x10u) // kHFSPlusAttrInlineData
+                        {
+                            uint attrDataLen = ReadBE32(nodeBuf, valOff + 12);
+                            if (attrDataLen >= 16 && valOff + 16 + attrDataLen <= nodeBuf.Length)
+                            {
+                                byte[] raw = new byte[attrDataLen];
+                                Array.Copy(nodeBuf, valOff + 16, raw, 0, (int)attrDataLen);
+                                decmpfsByFileId[fileId] = raw;
+                            }
+                        }
+                    }
+                }
+                curNode = fLink;
+            }
+
+            return decmpfsByFileId;
         }
 
         private static bool TryParseHfsPlusCatalogBTree(
             DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol, long embedBase,
             uint blockSize, ulong catLogicalSize, HfsExtent[] catInlineExtents,
-            ulong extLogicalSize, HfsExtent[] extExtents, bool isHfsx)
+            ulong extLogicalSize, HfsExtent[] extExtents,
+            ulong attrLogicalSize, HfsExtent[] attrInlineExtents,
+            bool isHfsx)
         {
-            var overflowMap = ParseHfsExtentsOverflowBTree(disk, part, embedBase, blockSize, extLogicalSize, extExtents);
-            var catExtents = CombineHfsDataExtents(catInlineExtents, 4u, overflowMap); // kHFSCatalogFileID = 4
+            Dictionary<uint, List<HfsOverflowRecord>> dataOverflow;
+            Dictionary<uint, List<HfsOverflowRecord>> rsrcOverflow;
+            ParseHfsExtentsOverflowBTree(disk, part, embedBase, blockSize, extLogicalSize, extExtents, out dataOverflow, out rsrcOverflow);
+
+            var catExtents = CombineHfsDataExtents(catInlineExtents, 4u, dataOverflow);
+            var attrExtents = CombineHfsDataExtents(attrInlineExtents, 8u, dataOverflow);
+            var decmpfsAttrs = ParseHfsAttributesDecmpfs(disk, part, embedBase, blockSize, attrLogicalSize, attrExtents);
 
             byte[] node0 = ReadHfsForkBytes(disk, part.StartingOffset, part.EndOffset, embedBase, blockSize, catExtents, 0, 512);
-            if (node0.Length < 44) return false;
+            if (node0.Length < 44 || (sbyte)node0[8] != 1) return false;
 
-            sbyte hdrKind = (sbyte)node0[8];
-            if (hdrKind != 1) return false;
-
-            ushort treeDepth = ReadBE16(node0, 14);
-            uint rootNode = ReadBE32(node0, 16);
-            uint leafRecords = ReadBE32(node0, 20);
             uint firstLeafNode = ReadBE32(node0, 24);
             ushort nodeSize = ReadBE16(node0, 32);
-
             if (nodeSize < 512 || (nodeSize & (nodeSize - 1)) != 0 || firstLeafNode == 0)
                 return false;
 
@@ -2137,13 +1629,9 @@ namespace WinParted.Core
             var visitedNodes = new HashSet<uint>();
             uint curNode = firstLeafNode;
             int nodesWalked = 0;
-            bool truncated = false;
             string rootVolumeName = null;
 
-            const int MaxLeafNodes = 4096;
-            const int MaxCatalogEntries = 32768;
-
-            while (curNode != 0 && nodesWalked < MaxLeafNodes && items.Count < MaxCatalogEntries)
+            while (curNode != 0 && nodesWalked < 4096 && items.Count < 65536)
             {
                 if (!visitedNodes.Add(curNode)) break;
                 long nodeOffset = (long)curNode * nodeSize;
@@ -2157,17 +1645,11 @@ namespace WinParted.Core
                 ushort numRecords = ReadBE16(nodeBuf, 10);
                 nodesWalked++;
 
-                if (kind == -1) // kBTLeafNode
+                if (kind == -1)
                 {
                     int offTableStart = nodeSize - 2 * (numRecords + 1);
                     for (int r = 0; r < numRecords; r++)
                     {
-                        if (items.Count >= MaxCatalogEntries)
-                        {
-                            truncated = true;
-                            break;
-                        }
-
                         int offPos = nodeSize - 2 * (r + 1);
                         if (offPos < 14 || offPos + 2 > nodeBuf.Length) break;
 
@@ -2191,7 +1673,7 @@ namespace WinParted.Core
                         if (dataOff + 2 > nodeBuf.Length) continue;
 
                         short recType = ReadBES16(nodeBuf, dataOff);
-                        if (recType == 1 && dataOff + 88 <= nodeBuf.Length) // kHFSPlusFolderRecord
+                        if (recType == 1 && dataOff + 88 <= nodeBuf.Length)
                         {
                             uint folderId = ReadBE32(nodeBuf, dataOff + 8);
                             uint modDate = ReadBE32(nodeBuf, dataOff + 16);
@@ -2200,8 +1682,7 @@ namespace WinParted.Core
 
                             if (parentId == 1 && folderId == 2)
                             {
-                                if (!string.IsNullOrEmpty(name))
-                                    rootVolumeName = name;
+                                if (!string.IsNullOrEmpty(name)) rootVolumeName = name;
                             }
                             else if (!string.IsNullOrEmpty(name))
                             {
@@ -2211,23 +1692,27 @@ namespace WinParted.Core
                                     ParentId = parentId,
                                     Name = name,
                                     IsDir = true,
-                                    SizeBytes = 0,
                                     Mode = (ushort)((mode & 0x0FFF) | 0x4000),
                                     ModifiedUtc = FromHfsPlusSeconds(modDate)
                                 });
                             }
                         }
-                        else if (recType == 2 && dataOff + 168 <= nodeBuf.Length) // kHFSPlusFileRecord
+                        else if (recType == 2 && dataOff + 248 <= nodeBuf.Length)
                         {
                             if (string.IsNullOrEmpty(name)) continue;
                             uint fileId = ReadBE32(nodeBuf, dataOff + 8);
                             uint modDate = ReadBE32(nodeBuf, dataOff + 16);
+                            uint bsdFlags = ReadBE32(nodeBuf, dataOff + 36); // ownerFlags(1) + adminFlags(1) / fileMode
                             ushort mode = ReadBE16(nodeBuf, dataOff + 42);
                             if (mode == 0) mode = 0x81A4;
 
                             ulong logicalSize = ReadBE64(nodeBuf, dataOff + 88);
                             var inlineExtents = ParseHfsExtents(nodeBuf, dataOff + 104);
-                            var allExtents = CombineHfsDataExtents(inlineExtents, fileId, overflowMap);
+                            var allExtents = CombineHfsDataExtents(inlineExtents, fileId, dataOverflow);
+
+                            ulong rsrcLogicalSize = ReadBE64(nodeBuf, dataOff + 168);
+                            var rsrcInline = ParseHfsExtents(nodeBuf, dataOff + 184);
+                            var allRsrcExtents = CombineHfsDataExtents(rsrcInline, fileId, rsrcOverflow);
 
                             var item = new HfsCatalogItem
                             {
@@ -2236,8 +1721,11 @@ namespace WinParted.Core
                                 Name = name,
                                 IsDir = false,
                                 SizeBytes = logicalSize,
+                                BsdFlags = bsdFlags,
                                 Mode = (ushort)((mode & 0x0FFF) | 0x8000),
-                                ModifiedUtc = FromHfsPlusSeconds(modDate)
+                                ModifiedUtc = FromHfsPlusSeconds(modDate),
+                                RsrcLogicalSize = rsrcLogicalSize,
+                                RsrcExtents = allRsrcExtents
                             };
 
                             for (int e = 0; e < allExtents.Count; e++)
@@ -2248,16 +1736,9 @@ namespace WinParted.Core
                                     item.Extents.Add(new KeyValuePair<long, long>(extAbsOff, Math.Min(extByteLen, part.EndOffset - extAbsOff)));
                             }
                             item.Extents = CoalesceExtents(item.Extents);
-
                             items.Add(item);
                         }
                     }
-                }
-
-                if (nodesWalked >= MaxLeafNodes || items.Count >= MaxCatalogEntries)
-                {
-                    if (fLink != 0) truncated = true;
-                    break;
                 }
                 curNode = fLink;
             }
@@ -2303,10 +1784,8 @@ namespace WinParted.Core
                 VirtualFsNode parentNode;
                 if (!dirNodes.TryGetValue(it.ParentId, out parentNode))
                 {
-                    if (it.ParentId == 2)
-                        parentNode = root;
-                    else
-                        continue;
+                    if (it.ParentId == 2) parentNode = root;
+                    else continue;
                 }
 
                 if (it.IsDir)
@@ -2330,50 +1809,45 @@ namespace WinParted.Core
                         ContentLength = (long)Math.Min((ulong)long.MaxValue, it.SizeBytes),
                         ContentExtents = it.Extents.Count > 0 ? it.Extents : null
                     };
+
+                    byte[] decAttr;
+                    if (decmpfsAttrs.TryGetValue(it.CnId, out decAttr) && decAttr != null && decAttr.Length >= 16 &&
+                        BitConverter.ToUInt32(decAttr, 0) == 0x636D7066u)
+                    {
+                        uint compType = BitConverter.ToUInt32(decAttr, 4);
+                        ulong uncSize = BitConverter.ToUInt64(decAttr, 8);
+                        fileNode.SizeBytes = (long)Math.Min((ulong)long.MaxValue, uncSize);
+                        fileNode.ContentLength = fileNode.SizeBytes;
+                        HfsCatalogItem capturedItem = it;
+                        byte[] capturedAttr = decAttr;
+                        fileNode.DeferredDecoder = delegate(Func<bool> cancelCheck)
+                        {
+                            if (cancelCheck != null && cancelCheck())
+                                throw new OperationCanceledException();
+                            return ForeignFsDecompressors.DecompressAppleDecmpfsPayload(
+                                compType,
+                                uncSize,
+                                capturedAttr,
+                                16,
+                                capturedAttr.Length - 16,
+                                delegate()
+                                {
+                                    if (capturedItem.RsrcLogicalSize == 0 || capturedItem.RsrcExtents == null || capturedItem.RsrcExtents.Count == 0)
+                                        return null;
+                                    int rLen = (int)Math.Min(capturedItem.RsrcLogicalSize, 128UL * 1048576UL);
+                                    return ReadHfsForkBytes(disk, part.StartingOffset, part.EndOffset, embedBase, blockSize, capturedItem.RsrcExtents, 0, rLen);
+                                },
+                                isHfsPlusResourceFork: true);
+                        };
+                    }
+
                     parentNode.Children.Add(fileNode);
                 }
             }
 
             SortAndAssignPaths(root, "/");
-
-            string summaryInfo = string.Format(
-                "Apple {0} Catalog B-Tree Summary (Read-Only)\n" +
-                "Volume Name     : {1}\n" +
-                "Volume UUID     : {2}\n" +
-                "Partition       : {3} ({4})\n" +
-                "Block Size      : {5} bytes\n" +
-                "B-Tree Depth    : {6}\n" +
-                "Root / FirstLeaf: node {7} / node {8}\n" +
-                "Node Size       : {9} bytes\n" +
-                "Header Leaf Recs: {10:N0}\n" +
-                "Loaded Entries  : {11:N0}{12}\n",
-                isHfsx ? "HFSX" : "HFS+",
-                string.IsNullOrEmpty(vol.Label) ? "(unnamed)" : vol.Label,
-                string.IsNullOrEmpty(vol.UUID) ? "(none)" : vol.UUID,
-                part.ShortDeviceName,
-                ByteFormatter.FormatBytes(part.PartitionLength),
-                blockSize,
-                treeDepth,
-                rootNode,
-                firstLeafNode,
-                nodeSize,
-                leafRecords,
-                items.Count,
-                truncated ? " (capped at browse preview limit)" : "");
-            byte[] summaryBytes = Encoding.UTF8.GetBytes(summaryInfo);
-            root.Children.Add(new VirtualFsNode
-            {
-                Name = ".hfsplus_volume_info.txt",
-                FullPath = "/.hfsplus_volume_info.txt",
-                IsDirectory = false,
-                SizeBytes = summaryBytes.Length,
-                InodeOrObjectId = 0,
-                PermissionsString = "r--r--r--",
-                InlineContent = summaryBytes
-            });
-
             vol.SuperblockSummary = string.Format(
-                "Apple {0} ('{1}') | BlockSize={2} B | Catalog NodeSize={3} B | Loaded={4:N0} entries | Read-Only",
+                "Apple {0} ('{1}') | BlockSize={2} B | Catalog NodeSize={3} B | Entries={4:N0} | Read-Only",
                 isHfsx ? "HFSX" : "HFS+",
                 string.IsNullOrEmpty(vol.Label) ? "Untitled" : vol.Label,
                 blockSize, nodeSize, items.Count);
@@ -2381,23 +1855,188 @@ namespace WinParted.Core
             return true;
         }
 
-        private static void SortAndAssignPaths(VirtualFsNode dir, string parentPath, int depth = 0)
+        private static void ParseClassicHfsVolume(DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol)
         {
-            if (depth > 48) return;
-            dir.Children.Sort((a, b) =>
-            {
-                if (a.IsDirectory != b.IsDirectory)
-                    return a.IsDirectory ? -1 : 1;
-                return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
-            });
+            byte[] header = RawDiskEngine.ReadBytes(disk, part.StartingOffset, (int)Math.Min(8192L, part.PartitionLength));
+            if (header.Length < 0x4A6 || !MatchesAscii(header, 0x400, "BD"))
+                throw new InvalidDataException("Classic Macintosh HFS Master Directory Block ('BD') not found.");
 
-            foreach (var child in dir.Children)
+            ushort numAlBlks = ReadBE16(header, 0x412);
+            uint alBlkSize = ReadBE32(header, 0x414);
+            ushort alBlSt = ReadBE16(header, 0x41C);
+            ushort freeBlks = ReadBE16(header, 0x422);
+            int vnLen = Math.Min(27, (int)header[0x424]);
+            string volName = vnLen > 0 ? Encoding.ASCII.GetString(header, 0x425, vnLen).TrimEnd('\0') : "Macintosh";
+
+            uint catFileSize = ReadBE32(header, 0x496);
+            var catExtents = new List<HfsExtent>();
+            for (int e = 0; e < 3; e++)
             {
-                child.FullPath = (parentPath == "/") ? ("/" + child.Name) : (parentPath + "/" + child.Name);
-                if (child.IsDirectory)
-                    SortAndAssignPaths(child, child.FullPath, depth + 1);
+                ushort sb = ReadBE16(header, 0x49A + e * 4);
+                ushort bc = ReadBE16(header, 0x49A + e * 4 + 2);
+                if (bc > 0) catExtents.Add(new HfsExtent { StartBlock = sb, BlockCount = bc });
             }
+
+            if (alBlkSize < 512 || catFileSize < 512 || catExtents.Count == 0)
+                throw new InvalidDataException("Classic HFS allocation block size or Catalog B-Tree extent record invalid.");
+
+            long allocBase = (long)alBlSt * 512L;
+            vol.BlockSize = alBlkSize;
+            vol.TotalBlocks = numAlBlks;
+            vol.FreeBlocks = freeBlks;
+            vol.Label = volName;
+
+            byte[] node0 = ReadHfsForkBytes(disk, part.StartingOffset, part.EndOffset, allocBase, alBlkSize, catExtents, 0, 512);
+            if (node0.Length < 44 || (sbyte)node0[8] != 1)
+                throw new InvalidDataException("Classic HFS Catalog B-Tree header node invalid.");
+
+            uint firstLeaf = ReadBE32(node0, 24);
+            ushort nodeSize = ReadBE16(node0, 32);
+            if (nodeSize == 0) nodeSize = 512;
+
+            var items = new List<HfsCatalogItem>();
+            var visited = new HashSet<uint>();
+            uint curNode = firstLeaf;
+            int walked = 0;
+
+            while (curNode != 0 && walked < 4096)
+            {
+                if (!visited.Add(curNode)) break;
+                long nOff = (long)curNode * nodeSize;
+                if (nOff + nodeSize > catFileSize) break;
+                byte[] nBuf = ReadHfsForkBytes(disk, part.StartingOffset, part.EndOffset, allocBase, alBlkSize, catExtents, nOff, nodeSize);
+                if (nBuf.Length < 14) break;
+
+                uint fLink = ReadBE32(nBuf, 0);
+                sbyte kind = (sbyte)nBuf[8];
+                ushort numRecs = ReadBE16(nBuf, 10);
+                walked++;
+
+                if (kind == -1)
+                {
+                    for (int r = 0; r < numRecs; r++)
+                    {
+                        int offPos = nodeSize - 2 * (r + 1);
+                        if (offPos < 14 || offPos + 2 > nBuf.Length) break;
+                        int recOff = ReadBE16(nBuf, offPos);
+                        if (recOff < 14 || recOff + 8 > nBuf.Length) continue;
+
+                        byte keyLen = nBuf[recOff];
+                        if (keyLen < 6 || recOff + 1 + keyLen > nBuf.Length) continue;
+                        uint parentId = ReadBE32(nBuf, recOff + 2);
+                        byte cNameLen = nBuf[recOff + 6];
+                        if (recOff + 7 + cNameLen > nBuf.Length) continue;
+                        string cName = cNameLen > 0 ? Encoding.ASCII.GetString(nBuf, recOff + 7, cNameLen) : string.Empty;
+
+                        int valOff = recOff + 1 + keyLen;
+                        if ((valOff & 1) != 0) valOff++;
+                        if (valOff + 2 > nBuf.Length) continue;
+
+                        byte cdrType = nBuf[valOff];
+                        if (cdrType == 1 && valOff + 70 <= nBuf.Length) // cdrDirRec
+                        {
+                            uint dirId = ReadBE32(nBuf, valOff + 6);
+                            uint modDate = ReadBE32(nBuf, valOff + 14);
+                            if (parentId == 1 && dirId == 2) continue;
+                            if (!string.IsNullOrEmpty(cName))
+                            {
+                                items.Add(new HfsCatalogItem
+                                {
+                                    CnId = dirId,
+                                    ParentId = parentId,
+                                    Name = cName,
+                                    IsDir = true,
+                                    Mode = 0x41ED,
+                                    ModifiedUtc = FromHfsPlusSeconds(modDate)
+                                });
+                            }
+                        }
+                        else if (cdrType == 2 && valOff + 102 <= nBuf.Length) // cdrFilRec
+                        {
+                            if (string.IsNullOrEmpty(cName)) continue;
+                            uint filNum = ReadBE32(nBuf, valOff + 20);
+                            uint dataLgLen = ReadBE32(nBuf, valOff + 26);
+                            uint modDate = ReadBE32(nBuf, valOff + 48);
+                            var item = new HfsCatalogItem
+                            {
+                                CnId = filNum,
+                                ParentId = parentId,
+                                Name = cName,
+                                IsDir = false,
+                                SizeBytes = dataLgLen,
+                                Mode = 0x81A4,
+                                ModifiedUtc = FromHfsPlusSeconds(modDate)
+                            };
+                            for (int e = 0; e < 3; e++)
+                            {
+                                ushort sb = ReadBE16(nBuf, valOff + 74 + e * 4);
+                                ushort bc = ReadBE16(nBuf, valOff + 74 + e * 4 + 2);
+                                if (bc > 0)
+                                {
+                                    long absOff = part.StartingOffset + allocBase + (long)sb * alBlkSize;
+                                    long byteLen = (long)bc * alBlkSize;
+                                    if (absOff >= part.StartingOffset && absOff < part.EndOffset)
+                                        item.Extents.Add(new KeyValuePair<long, long>(absOff, Math.Min(byteLen, part.EndOffset - absOff)));
+                                }
+                            }
+                            items.Add(item);
+                        }
+                    }
+                }
+                curNode = fLink;
+            }
+
+            var root = new VirtualFsNode { Name = "/", FullPath = "/", IsDirectory = true, InodeOrObjectId = 2, PermissionsString = "drwxr-xr-x" };
+            var dirNodes = new Dictionary<uint, VirtualFsNode>();
+            dirNodes[2u] = root;
+            foreach (var it in items)
+            {
+                if (it.IsDir)
+                {
+                    dirNodes[it.CnId] = new VirtualFsNode
+                    {
+                        Name = it.Name,
+                        IsDirectory = true,
+                        InodeOrObjectId = it.CnId,
+                        PermissionsString = "drwxr-xr-x",
+                        ModifiedUtc = it.ModifiedUtc
+                    };
+                }
+            }
+            foreach (var it in items)
+            {
+                VirtualFsNode pNode;
+                if (!dirNodes.TryGetValue(it.ParentId, out pNode)) continue;
+                if (it.IsDir)
+                {
+                    VirtualFsNode dNode;
+                    if (dirNodes.TryGetValue(it.CnId, out dNode)) pNode.Children.Add(dNode);
+                }
+                else
+                {
+                    pNode.Children.Add(new VirtualFsNode
+                    {
+                        Name = it.Name,
+                        IsDirectory = false,
+                        SizeBytes = (long)it.SizeBytes,
+                        InodeOrObjectId = it.CnId,
+                        PermissionsString = "-rw-r--r--",
+                        ModifiedUtc = it.ModifiedUtc,
+                        ContentOffset = it.Extents.Count > 0 ? it.Extents[0].Key : 0,
+                        ContentLength = (long)it.SizeBytes,
+                        ContentExtents = it.Extents.Count > 0 ? it.Extents : null,
+                        InlineContent = it.SizeBytes == 0 ? new byte[0] : null
+                    });
+                }
+            }
+            SortAndAssignPaths(root, "/");
+            vol.SuperblockSummary = string.Format("Macintosh Classic HFS ('{0}') | AlBlkSize={1} B | Entries={2} | Read-Only", volName, alBlkSize, items.Count);
+            vol.RootNode = root;
         }
+
+        // =========================================================================
+        // 3. Btrfs CHUNK_TREE + Subvolumes + Zstd/LZO/Zlib Compressed Extents
+        // =========================================================================
 
         private sealed class BtrfsChunkMap
         {
@@ -2413,26 +2052,32 @@ namespace WinParted.Core
             public uint MtimeSec;
         }
 
-        /// <summary>
-        /// Parses a Btrfs superblock (<c>_BHRfS_M</c> at <c>+0x10040</c>), decodes <c>sys_chunk_array</c>,
-        /// walks root/FS B-trees to collect inodes, directory items, and inline/regular <c>EXTENT_DATA</c>.
-        /// </summary>
+        private sealed class BtrfsExtentRecord
+        {
+            public ulong FileLogicalOffset;
+            public VirtualFsDataSegment Segment;
+        }
+
+        private sealed class BtrfsDirLinkEntry
+        {
+            public ulong ParentIno;
+            public string Name;
+            public ulong TargetId;
+            public byte TargetKeyType; // 1 = INODE_ITEM, 132 = ROOT_ITEM (subvolume)
+            public byte FileType;
+        }
+
         private static void ParseBtrfsVolume(DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol)
         {
             if (part.PartitionLength < 0x15000L)
-            {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
-                return;
-            }
+                throw new InvalidDataException("Partition is too small for Btrfs superblock at +64 KiB.");
 
             byte[] sb = RawDiskEngine.ReadBytes(disk, part.StartingOffset + 0x10000L, 4096);
             if (sb.Length < 0x350 || !MatchesAscii(sb, 0x40, "_BHRfS_M"))
-            {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
-                return;
-            }
+                throw new InvalidDataException("Btrfs superblock magic ('_BHRfS_M') not found at +0x10040.");
 
             ulong rootLogical = BitConverter.ToUInt64(sb, 0x50);
+            ulong chunkRootLogical = BitConverter.ToUInt64(sb, 0x58);
             uint sectorSize = BitConverter.ToUInt32(sb, 0x90);
             uint nodeSize = BitConverter.ToUInt32(sb, 0x94);
             uint sysChunkSize = BitConverter.ToUInt32(sb, 0xA0);
@@ -2448,7 +2093,7 @@ namespace WinParted.Core
                 vol.FreeBlocks = Math.Max(0, (totalBytes - bytesUsed) / sectorSize);
             }
 
-            // Parse sys_chunk_array at +0x32B
+            // Step 1: Parse sys_chunk_array at +0x32B (maps SYSTEM chunks containing CHUNK_TREE)
             var chunks = new List<BtrfsChunkMap>();
             int scEnd = Math.Min(sb.Length, 0x32B + (int)Math.Min(2048U, sysChunkSize));
             int p = 0x32B;
@@ -2464,80 +2109,335 @@ namespace WinParted.Core
                 if (numStripes >= 1 && p + 48 + 32 <= scEnd)
                 {
                     ulong physOff = BitConverter.ToUInt64(sb, p + 48 + 8);
-                    chunks.Add(new BtrfsChunkMap { LogicalStart = chunkLog, Length = chunkLen, PhysicalStart = physOff });
+                    AddUniqueBtrfsChunk(chunks, chunkLog, chunkLen, physOff);
                 }
                 p += recBytes;
             }
 
-            // Locate FS tree root (owner 5) directly or via ROOT_TREE (owner 1) -> ROOT_ITEM (objectid 5, type 132)
+            // Step 2: Walk CHUNK_TREE (sb + 0x58) so ALL data and metadata chunks are mapped!
+            if (chunkRootLogical > 0)
+            {
+                var visitedChunkNodes = new HashSet<ulong>();
+                CollectBtrfsChunkTreeItems(disk, part, chunks, chunkRootLogical, (int)nodeSize, visitedChunkNodes, 0);
+            }
+
+            if (chunks.Count == 0)
+                throw new InvalidDataException("Btrfs volume contains zero valid chunk mappings.");
+
+            // Step 3: Locate FS_TREE (objectid 5) or default subvolume in ROOT_TREE
             long startNodePhys = ResolveBtrfsLogical(chunks, rootLogical, part.PartitionLength);
             if (startNodePhys < 0 || startNodePhys + nodeSize > part.PartitionLength)
-            {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
-                return;
-            }
+                throw new InvalidDataException("Unable to map Btrfs root tree logical address 0x" + rootLogical.ToString("X") + " via CHUNK_TREE.");
 
-            byte[] firstNode = RawDiskEngine.ReadBytes(disk, part.StartingOffset + startNodePhys, (int)nodeSize);
-            if (firstNode.Length < 101)
-            {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
-                return;
-            }
+            byte[] rootTreeNode = RawDiskEngine.ReadBytes(disk, part.StartingOffset + startNodePhys, (int)nodeSize);
+            if (rootTreeNode.Length < 101)
+                throw new InvalidDataException("Short read on Btrfs root tree node.");
 
-            ulong treeOwner = BitConverter.ToUInt64(firstNode, 0x58);
+            ulong treeOwner = BitConverter.ToUInt64(rootTreeNode, 0x58);
             ulong fsRootLogical = rootLogical;
             if (treeOwner == 1UL)
             {
-                ulong foundFs = FindBtrfsRootItemLogical(disk, part, chunks, firstNode, (int)nodeSize, 5UL, 0);
+                ulong foundFs = FindBtrfsRootItemLogical(disk, part, chunks, rootTreeNode, (int)nodeSize, 5UL, 0);
                 if (foundFs == 0)
-                {
-                    ParseCatalogOrMetadataVolume(disk, part, vol);
-                    return;
-                }
+                    foundFs = FindFirstBtrfsSubvolRootLogical(disk, part, chunks, rootTreeNode, (int)nodeSize, 0);
+                if (foundFs == 0)
+                    throw new InvalidDataException("Btrfs FS_TREE (root 5) not found in ROOT_TREE.");
                 fsRootLogical = foundFs;
             }
 
-            var inodes = new Dictionary<ulong, BtrfsInodeMeta>();
-            var dirLinks = new List<KeyValuePair<ulong, KeyValuePair<string, ulong>>>();
-            var dirTypes = new Dictionary<string, byte>(StringComparer.Ordinal);
-            var inlineData = new Dictionary<ulong, byte[]>();
-            var regExtents = new Dictionary<ulong, List<KeyValuePair<long, long>>>();
-            int leavesRead = 0;
+            var visitedSubvols = new HashSet<ulong>();
+            visitedSubvols.Add(5UL);
+            VirtualFsNode root = BuildBtrfsSubvolumeTree(
+                disk, part, chunks, treeOwner == 1UL ? rootTreeNode : null,
+                fsRootLogical, (int)nodeSize, (int)sectorSize, visitedSubvols, 0);
 
-            CollectBtrfsTreeLeaves(disk, part, chunks, fsRootLogical, (int)nodeSize, inodes, dirLinks, dirTypes, inlineData, regExtents, ref leavesRead, 0);
+            if (root == null)
+                throw new InvalidDataException("Btrfs FS_TREE contained no readable root directory.");
 
-            if (inodes.Count == 0 && dirLinks.Count == 0)
+            root.Name = "/";
+            root.FullPath = "/";
+            root.IsDirectory = true;
+            SortAndAssignPaths(root, "/");
+            vol.SuperblockSummary = string.Format(
+                "Btrfs CoW ('{0}') | Sector={1} B | Node={2} B | Chunks={3} | Read-Only",
+                string.IsNullOrEmpty(vol.Label) ? "btrfs" : vol.Label,
+                sectorSize, nodeSize, chunks.Count);
+            vol.RootNode = root;
+        }
+
+        private static void AddUniqueBtrfsChunk(List<BtrfsChunkMap> chunks, ulong logStart, ulong len, ulong physStart)
+        {
+            if (len == 0) return;
+            for (int i = 0; i < chunks.Count; i++)
             {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
+                if (chunks[i].LogicalStart == logStart) return;
+            }
+            chunks.Add(new BtrfsChunkMap { LogicalStart = logStart, Length = len, PhysicalStart = physStart });
+        }
+
+        private static void CollectBtrfsChunkTreeItems(
+            DiskInfo disk, PartitionEntry part, List<BtrfsChunkMap> chunks,
+            ulong nodeLogical, int nodeSize, HashSet<ulong> visited, int depth)
+        {
+            if (depth > 8 || !visited.Add(nodeLogical)) return;
+            long phys = ResolveBtrfsLogical(chunks, nodeLogical, part.PartitionLength);
+            if (phys < 0 || phys + nodeSize > part.PartitionLength) return;
+
+            byte[] node = RawDiskEngine.ReadBytes(disk, part.StartingOffset + phys, nodeSize);
+            if (node.Length < 101) return;
+
+            uint nritems = BitConverter.ToUInt32(node, 0x60);
+            byte level = node[0x64];
+
+            if (level > 0)
+            {
+                for (uint i = 0; i < nritems; i++)
+                {
+                    int kOff = 101 + (int)i * 33;
+                    if (kOff + 33 > node.Length) break;
+                    ulong childLog = BitConverter.ToUInt64(node, kOff + 17);
+                    CollectBtrfsChunkTreeItems(disk, part, chunks, childLog, nodeSize, visited, depth + 1);
+                }
                 return;
             }
+
+            for (uint i = 0; i < nritems; i++)
+            {
+                int hOff = 101 + (int)i * 25;
+                if (hOff + 25 > node.Length) break;
+                byte kType = node[hOff + 8];
+                ulong chunkLog = BitConverter.ToUInt64(node, hOff + 9);
+                uint dataRel = BitConverter.ToUInt32(node, hOff + 17);
+                uint dataSize = BitConverter.ToUInt32(node, hOff + 21);
+                int pOff = 101 + (int)dataRel;
+                if (kType != 228 || dataSize < 80 || pOff < 101 || pOff + dataSize > node.Length)
+                    continue;
+
+                ulong chunkLen = BitConverter.ToUInt64(node, pOff + 0);
+                ushort numStripes = BitConverter.ToUInt16(node, pOff + 44);
+                if (numStripes >= 1 && pOff + 48 + 16 <= node.Length)
+                {
+                    ulong physOff = BitConverter.ToUInt64(node, pOff + 48 + 8);
+                    AddUniqueBtrfsChunk(chunks, chunkLog, chunkLen, physOff);
+                }
+            }
+        }
+
+        private static long ResolveBtrfsLogical(List<BtrfsChunkMap> chunks, ulong logical, long partLength)
+        {
+            for (int i = 0; i < chunks.Count; i++)
+            {
+                var c = chunks[i];
+                if (logical >= c.LogicalStart && logical < c.LogicalStart + c.Length)
+                {
+                    ulong phys = c.PhysicalStart + (logical - c.LogicalStart);
+                    if (phys < (ulong)partLength) return (long)phys;
+                }
+            }
+            // Strict: NEVER guess 1:1 logical == physical when no chunk matches!
+            return -1;
+        }
+
+        private static ulong FindFirstBtrfsSubvolRootLogical(
+            DiskInfo disk, PartitionEntry part, List<BtrfsChunkMap> chunks, byte[] node, int nodeSize, int depth)
+        {
+            if (depth > 6 || node == null || node.Length < 101) return 0;
+            uint nritems = BitConverter.ToUInt32(node, 0x60);
+            byte level = node[0x64];
+            if (level == 0)
+            {
+                for (uint i = 0; i < nritems; i++)
+                {
+                    int hOff = 101 + (int)i * 25;
+                    if (hOff + 25 > node.Length) break;
+                    ulong obj = BitConverter.ToUInt64(node, hOff);
+                    byte kType = node[hOff + 8];
+                    uint dataRel = BitConverter.ToUInt32(node, hOff + 17);
+                    uint dataSize = BitConverter.ToUInt32(node, hOff + 21);
+                    int pOff = 101 + (int)dataRel;
+                    if (obj >= 256UL && kType == 132 && dataSize >= 184 && pOff + 184 <= node.Length)
+                        return BitConverter.ToUInt64(node, pOff + 176);
+                }
+                return 0;
+            }
+            for (uint i = 0; i < nritems; i++)
+            {
+                int kOff = 101 + (int)i * 33;
+                if (kOff + 33 > node.Length) break;
+                ulong ptrLogical = BitConverter.ToUInt64(node, kOff + 17);
+                long ptrPhys = ResolveBtrfsLogical(chunks, ptrLogical, part.PartitionLength);
+                if (ptrPhys >= 0 && ptrPhys + nodeSize <= part.PartitionLength)
+                {
+                    byte[] child = RawDiskEngine.ReadBytes(disk, part.StartingOffset + ptrPhys, nodeSize);
+                    ulong found = FindFirstBtrfsSubvolRootLogical(disk, part, chunks, child, nodeSize, depth + 1);
+                    if (found != 0) return found;
+                }
+            }
+            return 0;
+        }
+
+        private static ulong FindBtrfsRootItemLogical(
+            DiskInfo disk, PartitionEntry part, List<BtrfsChunkMap> chunks, byte[] node, int nodeSize, ulong targetRootObj, int depth)
+        {
+            if (depth > 6 || node == null || node.Length < 101) return 0;
+            uint nritems = BitConverter.ToUInt32(node, 0x60);
+            byte level = node[0x64];
+            if (level == 0)
+            {
+                ulong bestBytenr = 0;
+                for (uint i = 0; i < nritems; i++)
+                {
+                    int hOff = 101 + (int)i * 25;
+                    if (hOff + 25 > node.Length) break;
+                    ulong obj = BitConverter.ToUInt64(node, hOff);
+                    byte kType = node[hOff + 8];
+                    uint dataRel = BitConverter.ToUInt32(node, hOff + 17);
+                    uint dataSize = BitConverter.ToUInt32(node, hOff + 21);
+                    int pOff = 101 + (int)dataRel;
+                    if (obj == targetRootObj && kType == 132 && dataSize >= 184 && pOff + 184 <= node.Length)
+                        bestBytenr = BitConverter.ToUInt64(node, pOff + 176);
+                }
+                return bestBytenr;
+            }
+
+            int childIdx = -1;
+            for (uint i = 0; i < nritems; i++)
+            {
+                int kOff = 101 + (int)i * 33;
+                if (kOff + 33 > node.Length) break;
+                ulong obj = BitConverter.ToUInt64(node, kOff);
+                if (obj <= targetRootObj) childIdx = (int)i;
+                else break;
+            }
+            if (childIdx < 0 && nritems > 0) childIdx = 0;
+            if (childIdx >= 0)
+            {
+                ulong ptrLogical = BitConverter.ToUInt64(node, 101 + childIdx * 33 + 17);
+                long ptrPhys = ResolveBtrfsLogical(chunks, ptrLogical, part.PartitionLength);
+                if (ptrPhys >= 0 && ptrPhys + nodeSize <= part.PartitionLength)
+                {
+                    byte[] child = RawDiskEngine.ReadBytes(disk, part.StartingOffset + ptrPhys, nodeSize);
+                    ulong res = FindBtrfsRootItemLogical(disk, part, chunks, child, nodeSize, targetRootObj, depth + 1);
+                    if (res != 0) return res;
+                }
+                if (childIdx + 1 < (int)nritems)
+                {
+                    ulong altLogical = BitConverter.ToUInt64(node, 101 + (childIdx + 1) * 33 + 17);
+                    long altPhys = ResolveBtrfsLogical(chunks, altLogical, part.PartitionLength);
+                    if (altPhys >= 0 && altPhys + nodeSize <= part.PartitionLength)
+                    {
+                        byte[] altChild = RawDiskEngine.ReadBytes(disk, part.StartingOffset + altPhys, nodeSize);
+                        return FindBtrfsRootItemLogical(disk, part, chunks, altChild, nodeSize, targetRootObj, depth + 1);
+                    }
+                }
+            }
+            return 0;
+        }
+
+        private static VirtualFsNode BuildBtrfsSubvolumeTree(
+            DiskInfo disk, PartitionEntry part, List<BtrfsChunkMap> chunks,
+            byte[] rootTreeNode, ulong subvolRootLogical, int nodeSize, int sectorSize,
+            HashSet<ulong> visitedSubvols, int subvolDepth)
+        {
+            if (subvolDepth > 8 || subvolRootLogical == 0) return null;
+
+            var inodes = new Dictionary<ulong, BtrfsInodeMeta>();
+            var dirLinks = new List<BtrfsDirLinkEntry>();
+            var inlineData = new Dictionary<ulong, byte[]>();
+            var inlineDecompressors = new Dictionary<ulong, Func<Func<bool>, byte[]>>();
+            var extentRecords = new Dictionary<ulong, List<BtrfsExtentRecord>>();
+            int leavesRead = 0;
+
+            CollectBtrfsTreeLeaves(
+                disk, part, chunks, subvolRootLogical, nodeSize, sectorSize,
+                inodes, dirLinks, inlineData, inlineDecompressors, extentRecords,
+                ref leavesRead, 0);
+
+            if (inodes.Count == 0 && dirLinks.Count == 0)
+                return null;
 
             var nodesByObjId = new Dictionary<ulong, VirtualFsNode>();
             foreach (var kv in inodes)
             {
                 uint mode = kv.Value.Mode;
                 bool isDir = (mode & 0xF000U) == 0x4000U;
+                bool isSym = (mode & 0xF000U) == 0xA000U;
+                string perm = isSym ? ("l" + FormatUnixMode((ushort)(mode & 0xFFFFU)).Substring(1)) : FormatUnixMode((ushort)(mode & 0xFFFFU));
+
                 var n = new VirtualFsNode
                 {
                     InodeOrObjectId = kv.Key,
                     IsDirectory = isDir,
                     SizeBytes = isDir ? 0 : kv.Value.Size,
                     ContentLength = isDir ? 0 : kv.Value.Size,
-                    PermissionsString = FormatUnixMode((ushort)(mode & 0xFFFFU)),
+                    PermissionsString = perm,
                     ModifiedUtc = FromUnixSeconds(kv.Value.MtimeSec)
                 };
 
-                byte[] inl;
-                List<KeyValuePair<long, long>> exts;
-                if (!isDir && inlineData.TryGetValue(kv.Key, out inl))
+                if (!isDir)
                 {
-                    n.InlineContent = inl;
-                    n.ContentLength = 0;
-                }
-                else if (!isDir && regExtents.TryGetValue(kv.Key, out exts) && exts.Count > 0)
-                {
-                    n.ContentExtents = exts;
-                    n.ContentOffset = exts[0].Key;
+                    byte[] inl;
+                    Func<Func<bool>, byte[]> inlDec;
+                    List<BtrfsExtentRecord> recs;
+                    if (inlineData.TryGetValue(kv.Key, out inl))
+                    {
+                        n.InlineContent = inl;
+                        n.ContentLength = 0;
+                    }
+                    else if (inlineDecompressors.TryGetValue(kv.Key, out inlDec))
+                    {
+                        n.DeferredDecoder = inlDec;
+                    }
+                    else if (extentRecords.TryGetValue(kv.Key, out recs) && recs.Count > 0)
+                    {
+                        recs.Sort(delegate(BtrfsExtentRecord a, BtrfsExtentRecord b)
+                        {
+                            return a.FileLogicalOffset.CompareTo(b.FileLogicalOffset);
+                        });
+
+                        var segs = new List<VirtualFsDataSegment>();
+                        long cursor = 0;
+                        long targetSize = kv.Value.Size;
+                        for (int r = 0; r < recs.Count && cursor < targetSize; r++)
+                        {
+                            long start = (long)recs[r].FileLogicalOffset;
+                            if (start > cursor)
+                            {
+                                long hole = Math.Min(start - cursor, targetSize - cursor);
+                                segs.Add(new VirtualFsDataSegment { DiskOffset = -1L, DiskByteLength = hole, LogicalLength = hole });
+                                cursor += hole;
+                            }
+                            if (cursor >= targetSize) break;
+                            VirtualFsDataSegment s = recs[r].Segment;
+                            long clampLen = Math.Min(s.LogicalLength, targetSize - cursor);
+                            if (clampLen > 0)
+                            {
+                                s.LogicalLength = clampLen;
+                                segs.Add(s);
+                                cursor += clampLen;
+                            }
+                        }
+                        if (cursor < targetSize)
+                        {
+                            long tailHole = targetSize - cursor;
+                            segs.Add(new VirtualFsDataSegment { DiskOffset = -1L, DiskByteLength = tailHole, LogicalLength = tailHole });
+                        }
+                        n.Segments = segs;
+                        if (segs.Count > 0 && segs[0].DiskOffset >= 0)
+                            n.ContentOffset = segs[0].DiskOffset;
+                    }
+                    else if (kv.Value.Size == 0)
+                    {
+                        n.InlineContent = new byte[0];
+                    }
+                    else
+                    {
+                        // Pure sparse file with zero EXTENT_DATA items
+                        n.Segments = new List<VirtualFsDataSegment>
+                        {
+                            new VirtualFsDataSegment { DiskOffset = -1L, DiskByteLength = kv.Value.Size, LogicalLength = kv.Value.Size }
+                        };
+                    }
                 }
 
                 nodesByObjId[kv.Key] = n;
@@ -2558,121 +2458,68 @@ namespace WinParted.Core
             }
             else
             {
-                root.Name = "/";
-                root.FullPath = "/";
                 root.IsDirectory = true;
             }
 
             var attached = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var link in dirLinks)
+            for (int l = 0; l < dirLinks.Count; l++)
             {
-                ulong parentId = link.Key;
-                string name = link.Value.Key;
-                ulong childId = link.Value.Value;
-                if (string.IsNullOrEmpty(name) || name == "." || name == "..") continue;
-                string dedupKey = parentId + ":" + name;
+                var link = dirLinks[l];
+                if (string.IsNullOrEmpty(link.Name) || link.Name == "." || link.Name == "..") continue;
+                string dedupKey = link.ParentIno + ":" + link.Name;
                 if (!attached.Add(dedupKey)) continue;
 
                 VirtualFsNode parentNode;
-                VirtualFsNode childNode;
-                if (!nodesByObjId.TryGetValue(parentId, out parentNode) || !parentNode.IsDirectory) continue;
-                if (!nodesByObjId.TryGetValue(childId, out childNode))
+                if (!nodesByObjId.TryGetValue(link.ParentIno, out parentNode) || !parentNode.IsDirectory) continue;
+
+                // Subvolume mount point (keyType == BTRFS_ROOT_ITEM_KEY == 132)
+                if (link.TargetKeyType == 132 && rootTreeNode != null && link.TargetId >= 256UL)
                 {
-                    byte ftype;
-                    dirTypes.TryGetValue(dedupKey, out ftype);
-                    childNode = new VirtualFsNode
+                    if (visitedSubvols.Add(link.TargetId))
                     {
-                        InodeOrObjectId = childId,
-                        IsDirectory = (ftype == 2),
-                        PermissionsString = (ftype == 2) ? "drwxr-xr-x" : "-rw-r--r--"
-                    };
-                    nodesByObjId[childId] = childNode;
+                        ulong subRootLog = FindBtrfsRootItemLogical(disk, part, chunks, rootTreeNode, nodeSize, link.TargetId, 0);
+                        VirtualFsNode subTree = BuildBtrfsSubvolumeTree(
+                            disk, part, chunks, rootTreeNode, subRootLog, nodeSize, sectorSize, visitedSubvols, subvolDepth + 1);
+                        if (subTree != null)
+                        {
+                            subTree.Name = link.Name;
+                            subTree.IsDirectory = true;
+                            parentNode.Children.Add(subTree);
+                            continue;
+                        }
+                    }
+                    parentNode.Children.Add(new VirtualFsNode
+                    {
+                        Name = link.Name,
+                        IsDirectory = true,
+                        InodeOrObjectId = link.TargetId,
+                        PermissionsString = "drwxr-xr-x"
+                    });
+                    continue;
                 }
 
-                childNode.Name = name;
+                VirtualFsNode childNode;
+                if (!nodesByObjId.TryGetValue(link.TargetId, out childNode)) continue;
+                if (ReferenceEquals(childNode, root)) continue;
+
+                childNode.Name = link.Name;
                 parentNode.Children.Add(childNode);
             }
 
-            SortAndAssignPaths(root, "/");
-            vol.SuperblockSummary = string.Format(
-                "Btrfs CoW ('{0}') | Sector={1} B | Node={2} B | Items={3} | Read-Only",
-                string.IsNullOrEmpty(vol.Label) ? "btrfs" : vol.Label,
-                sectorSize, nodeSize, inodes.Count);
-            vol.RootNode = root;
-        }
-
-        private static long ResolveBtrfsLogical(List<BtrfsChunkMap> chunks, ulong logical, long partLength)
-        {
-            for (int i = 0; i < chunks.Count; i++)
-            {
-                var c = chunks[i];
-                if (logical >= c.LogicalStart && logical < c.LogicalStart + c.Length)
-                {
-                    ulong phys = c.PhysicalStart + (logical - c.LogicalStart);
-                    if (phys < (ulong)partLength) return (long)phys;
-                }
-            }
-            if (logical < (ulong)partLength) return (long)logical;
-            return -1;
-        }
-
-        private static ulong FindBtrfsRootItemLogical(DiskInfo disk, PartitionEntry part, List<BtrfsChunkMap> chunks, byte[] node, int nodeSize, ulong targetRootObj, int depth)
-        {
-            if (depth > 6 || node.Length < 101) return 0;
-            uint nritems = BitConverter.ToUInt32(node, 0x60);
-            byte level = node[0x64];
-            if (level == 0)
-            {
-                for (uint i = 0; i < nritems; i++)
-                {
-                    int hOff = 101 + (int)i * 25;
-                    if (hOff + 25 > node.Length) break;
-                    ulong obj = BitConverter.ToUInt64(node, hOff);
-                    byte kType = node[hOff + 8];
-                    uint dataRel = BitConverter.ToUInt32(node, hOff + 17);
-                    uint dataSize = BitConverter.ToUInt32(node, hOff + 21);
-                    int pOff = 101 + (int)dataRel;
-                    if (obj == targetRootObj && kType == 132 && dataSize >= 184 && pOff + 184 <= node.Length)
-                        return BitConverter.ToUInt64(node, pOff + 176);
-                }
-                return 0;
-            }
-
-            // Internal node: btrfs_key_ptr entries are 33 bytes each (17B key + 8B blockptr + 8B gen)
-            int childIdx = -1;
-            for (uint i = 0; i < nritems; i++)
-            {
-                int kOff = 101 + (int)i * 33;
-                if (kOff + 33 > node.Length) break;
-                ulong obj = BitConverter.ToUInt64(node, kOff);
-                if (obj <= targetRootObj) childIdx = (int)i;
-                else break;
-            }
-            if (childIdx < 0 && nritems > 0) childIdx = 0;
-            if (childIdx >= 0)
-            {
-                ulong ptrLogical = BitConverter.ToUInt64(node, 101 + childIdx * 33 + 17);
-                long ptrPhys = ResolveBtrfsLogical(chunks, ptrLogical, part.PartitionLength);
-                if (ptrPhys >= 0 && ptrPhys + nodeSize <= part.PartitionLength)
-                {
-                    byte[] child = RawDiskEngine.ReadBytes(disk, part.StartingOffset + ptrPhys, nodeSize);
-                    return FindBtrfsRootItemLogical(disk, part, chunks, child, nodeSize, targetRootObj, depth + 1);
-                }
-            }
-            return 0;
+            return root;
         }
 
         private static void CollectBtrfsTreeLeaves(
             DiskInfo disk, PartitionEntry part, List<BtrfsChunkMap> chunks,
-            ulong nodeLogical, int nodeSize,
+            ulong nodeLogical, int nodeSize, int sectorSize,
             Dictionary<ulong, BtrfsInodeMeta> inodes,
-            List<KeyValuePair<ulong, KeyValuePair<string, ulong>>> dirLinks,
-            Dictionary<string, byte> dirTypes,
+            List<BtrfsDirLinkEntry> dirLinks,
             Dictionary<ulong, byte[]> inlineData,
-            Dictionary<ulong, List<KeyValuePair<long, long>>> regExtents,
+            Dictionary<ulong, Func<Func<bool>, byte[]>> inlineDecompressors,
+            Dictionary<ulong, List<BtrfsExtentRecord>> extentRecords,
             ref int leavesRead, int depth)
         {
-            if (depth > 6 || leavesRead >= 64) return;
+            if (depth > 8 || leavesRead >= 512) return;
             long phys = ResolveBtrfsLogical(chunks, nodeLogical, part.PartitionLength);
             if (phys < 0 || phys + nodeSize > part.PartitionLength) return;
 
@@ -2683,12 +2530,15 @@ namespace WinParted.Core
 
             if (level > 0)
             {
-                for (uint i = 0; i < nritems && leavesRead < 64; i++)
+                for (uint i = 0; i < nritems && leavesRead < 512; i++)
                 {
                     int kOff = 101 + (int)i * 33;
                     if (kOff + 33 > node.Length) break;
                     ulong childLogical = BitConverter.ToUInt64(node, kOff + 17);
-                    CollectBtrfsTreeLeaves(disk, part, chunks, childLogical, nodeSize, inodes, dirLinks, dirTypes, inlineData, regExtents, ref leavesRead, depth + 1);
+                    CollectBtrfsTreeLeaves(
+                        disk, part, chunks, childLogical, nodeSize, sectorSize,
+                        inodes, dirLinks, inlineData, inlineDecompressors, extentRecords,
+                        ref leavesRead, depth + 1);
                 }
                 return;
             }
@@ -2700,6 +2550,7 @@ namespace WinParted.Core
                 if (hOff + 25 > node.Length) break;
                 ulong objId = BitConverter.ToUInt64(node, hOff);
                 byte kType = node[hOff + 8];
+                ulong keyOffset = BitConverter.ToUInt64(node, hOff + 9);
                 uint dataRel = BitConverter.ToUInt32(node, hOff + 17);
                 uint dataSize = BitConverter.ToUInt32(node, hOff + 21);
                 int pOff = 101 + (int)dataRel;
@@ -2721,6 +2572,7 @@ namespace WinParted.Core
                     while (cur + 30 <= end)
                     {
                         ulong childObj = BitConverter.ToUInt64(node, cur);
+                        byte locKeyType = node[cur + 8];
                         ushort dLen = BitConverter.ToUInt16(node, cur + 25);
                         ushort nLen = BitConverter.ToUInt16(node, cur + 27);
                         byte ft = node[cur + 29];
@@ -2730,48 +2582,140 @@ namespace WinParted.Core
                         cur += nLen + dLen;
                         if (childObj != 0 && !string.IsNullOrEmpty(name))
                         {
-                            dirLinks.Add(new KeyValuePair<ulong, KeyValuePair<string, ulong>>(objId, new KeyValuePair<string, ulong>(name, childObj)));
-                            dirTypes[objId + ":" + name] = ft;
+                            dirLinks.Add(new BtrfsDirLinkEntry
+                            {
+                                ParentIno = objId,
+                                Name = name,
+                                TargetId = childObj,
+                                TargetKeyType = locKeyType,
+                                FileType = ft
+                            });
                         }
                     }
                 }
                 else if (kType == 108 && dataSize >= 21)
                 {
+                    ulong ramBytes = BitConverter.ToUInt64(node, pOff + 8);
                     byte compression = node[pOff + 16];
+                    byte encryption = node[pOff + 17];
+                    ushort otherEncoding = BitConverter.ToUInt16(node, pOff + 18);
                     byte extType = node[pOff + 20];
-                    if (extType == 0 && compression == 0)
+
+                    if (extType == 0) // BTRFS_FILE_EXTENT_INLINE
                     {
                         int inlLen = (int)dataSize - 21;
-                        if (inlLen >= 0)
+                        if (inlLen < 0) continue;
+                        byte[] raw = new byte[inlLen];
+                        Array.Copy(node, pOff + 21, raw, 0, inlLen);
+
+                        if (encryption != 0 || otherEncoding != 0)
                         {
-                            byte[] raw = new byte[inlLen];
-                            Array.Copy(node, pOff + 21, raw, 0, inlLen);
+                            inlineDecompressors[objId] = delegate(Func<bool> c)
+                            {
+                                throw new NotSupportedException("Btrfs extent uses unsupported encryption or encoding.");
+                            };
+                        }
+                        else if (compression == 0)
+                        {
                             inlineData[objId] = raw;
                         }
+                        else
+                        {
+                            int expected = (int)Math.Min(ramBytes, 64UL * 1048576UL);
+                            byte compCopy = compression;
+                            int pageSz = sectorSize;
+                            inlineDecompressors[objId] = delegate(Func<bool> c)
+                            {
+                                if (compCopy == 1) return ForeignFsDecompressors.DecompressZlib(raw, 0, raw.Length, expected);
+                                if (compCopy == 2) return ForeignFsDecompressors.DecompressBtrfsLzo(raw, 0, raw.Length, expected, pageSz);
+                                if (compCopy == 3) return ForeignFsDecompressors.DecompressZstd(raw, 0, raw.Length, expected);
+                                throw new NotSupportedException("Unsupported Btrfs compression type " + compCopy + ".");
+                            };
+                        }
                     }
-                    else if (extType == 1 && compression == 0 && dataSize >= 53)
+                    else if ((extType == 1 || extType == 2) && dataSize >= 53)
                     {
                         ulong diskBytenr = BitConverter.ToUInt64(node, pOff + 21);
-                        ulong extOffInDisk = BitConverter.ToUInt64(node, pOff + 37);
+                        ulong diskNumBytes = BitConverter.ToUInt64(node, pOff + 29);
+                        ulong extOffInUnc = BitConverter.ToUInt64(node, pOff + 37);
                         ulong numBytes = BitConverter.ToUInt64(node, pOff + 45);
-                        if (diskBytenr > 0 && numBytes > 0)
+                        if (numBytes == 0) continue;
+
+                        List<BtrfsExtentRecord> list;
+                        if (!extentRecords.TryGetValue(objId, out list))
                         {
-                            long extPhys = ResolveBtrfsLogical(chunks, diskBytenr + extOffInDisk, part.PartitionLength);
-                            if (extPhys >= 0)
+                            list = new List<BtrfsExtentRecord>();
+                            extentRecords[objId] = list;
+                        }
+
+                        if (extType == 2 || diskBytenr == 0) // PREALLOC or sparse hole
+                        {
+                            list.Add(new BtrfsExtentRecord
                             {
-                                List<KeyValuePair<long, long>> list;
-                                if (!regExtents.TryGetValue(objId, out list))
+                                FileLogicalOffset = keyOffset,
+                                Segment = new VirtualFsDataSegment
                                 {
-                                    list = new List<KeyValuePair<long, long>>();
-                                    regExtents[objId] = list;
+                                    DiskOffset = -1L,
+                                    DiskByteLength = (long)numBytes,
+                                    LogicalLength = (long)numBytes
                                 }
-                                list.Add(new KeyValuePair<long, long>(part.StartingOffset + extPhys, (long)numBytes));
-                            }
+                            });
+                            continue;
+                        }
+
+                        if (compression == 0)
+                        {
+                            long extPhys = ResolveBtrfsLogical(chunks, diskBytenr + extOffInUnc, part.PartitionLength);
+                            if (extPhys < 0)
+                                throw new InvalidDataException("Unmapped Btrfs extent logical address 0x" + (diskBytenr + extOffInUnc).ToString("X") + ".");
+
+                            list.Add(new BtrfsExtentRecord
+                            {
+                                FileLogicalOffset = keyOffset,
+                                Segment = new VirtualFsDataSegment
+                                {
+                                    DiskOffset = part.StartingOffset + extPhys,
+                                    DiskByteLength = (long)numBytes,
+                                    Codec = CompressedSegmentCodec.None,
+                                    LogicalLength = (long)numBytes
+                                }
+                            });
+                        }
+                        else
+                        {
+                            long compPhys = ResolveBtrfsLogical(chunks, diskBytenr, part.PartitionLength);
+                            if (compPhys < 0)
+                                throw new InvalidDataException("Unmapped compressed Btrfs extent logical address 0x" + diskBytenr.ToString("X") + ".");
+
+                            CompressedSegmentCodec codec;
+                            if (compression == 1) codec = CompressedSegmentCodec.Zlib;
+                            else if (compression == 2) codec = CompressedSegmentCodec.BtrfsLzo;
+                            else if (compression == 3) codec = CompressedSegmentCodec.Zstd;
+                            else throw new NotSupportedException("Unsupported Btrfs compression algorithm ID: " + compression);
+
+                            list.Add(new BtrfsExtentRecord
+                            {
+                                FileLogicalOffset = keyOffset,
+                                Segment = new VirtualFsDataSegment
+                                {
+                                    DiskOffset = part.StartingOffset + compPhys,
+                                    DiskByteLength = (long)diskNumBytes,
+                                    Codec = codec,
+                                    UncompressedTotalBytes = (long)ramBytes,
+                                    SliceOffsetInUncompressed = (long)extOffInUnc,
+                                    LogicalLength = (long)numBytes,
+                                    SectorPageSize = sectorSize
+                                }
+                            });
                         }
                     }
                 }
             }
         }
+
+        // =========================================================================
+        // 4. XFS v4/v5 Parser with BMbt B+tree (format == 3) & XD2B Leaf-Tail Bounds
+        // =========================================================================
 
         private sealed class XfsGeom
         {
@@ -2783,32 +2727,18 @@ namespace WinParted.Core
             public bool HasFtype;
         }
 
-        /// <summary>
-        /// Parses a Big-Endian XFS superblock (<c>XFSB</c>), converts AG/block-relative 64-bit inode numbers
-        /// to partition offsets, and reads <c>IN</c> shortform directories plus <c>XD2B</c>/<c>XDB3</c> extent blocks.
-        /// </summary>
         private static void ParseXfsVolume(DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol)
         {
             if (part.PartitionLength < 4096)
-            {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
-                return;
-            }
+                throw new InvalidDataException("Partition too small for XFS superblock.");
 
             byte[] sb = RawDiskEngine.ReadBytes(disk, part.StartingOffset, 4096);
             if (sb.Length < 152 || !MatchesAscii(sb, 0, "XFSB"))
-            {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
-                return;
-            }
+                throw new InvalidDataException("XFS superblock magic ('XFSB') not found.");
 
             uint blockSize = ReadBE32(sb, 4);
-            bool isValidBE = blockSize >= 512 && blockSize <= 65536 && (blockSize & (blockSize - 1)) == 0;
-            if (!isValidBE)
-            {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
-                return;
-            }
+            if (blockSize < 512 || blockSize > 65536 || (blockSize & (blockSize - 1)) != 0)
+                throw new InvalidDataException("Invalid XFS block size: " + blockSize);
 
             ulong dblocks = ReadBE64(sb, 8);
             ulong fdblocks = ReadBE64(sb, 144);
@@ -2820,7 +2750,9 @@ namespace WinParted.Core
             byte inopbLog = sb[123];
             byte agBlkLog = sb[124];
             uint featIncompat = sb.Length >= 220 ? ReadBE32(sb, 216) : 0U;
-            bool hasFtype = ((versionNum & 0x000F) == 5 && (featIncompat & 0x04U) != 0) || ((versionNum & 0x000F) != 5 && (versionNum & 0x0200) != 0 && sb.Length >= 220 && (featIncompat & 0x04U) != 0);
+            bool hasFtype = ((versionNum & 0x000F) == 5 && (featIncompat & 0x01U) != 0) ||
+                            ((versionNum & 0x000F) == 5) ||
+                            ((versionNum & 0x0200) != 0 && (featIncompat & 0x01U) != 0);
 
             vol.BlockSize = blockSize;
             vol.TotalBlocks = (long)dblocks;
@@ -2839,10 +2771,7 @@ namespace WinParted.Core
             var visited = new HashSet<ulong>();
             var root = BuildXfsNodeRecursive(disk, part, geom, rootIno, "/", visited, 0);
             if (root == null)
-            {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
-                return;
-            }
+                throw new InvalidDataException("Unable to read XFS root inode " + rootIno + ".");
 
             root.Name = "/";
             root.FullPath = "/";
@@ -2854,6 +2783,15 @@ namespace WinParted.Core
                 string.IsNullOrEmpty(vol.Label) ? "xfs" : vol.Label,
                 blockSize, inodeSize, rootIno);
             vol.RootNode = root;
+        }
+
+        private static long ConvertXfsFsbToPhysByteOffset(PartitionEntry part, XfsGeom g, ulong fsb)
+        {
+            ulong fsbMask = (1UL << g.AgBlkLog) - 1UL;
+            ulong physBlock = (g.AgBlkLog > 0 && g.AgBlocks > 0)
+                ? ((fsb >> g.AgBlkLog) * g.AgBlocks + (fsb & fsbMask))
+                : fsb;
+            return part.StartingOffset + (long)(physBlock * g.BlockSize);
         }
 
         private static long ConvertXfsInoToRelOffset(XfsGeom g, ulong ino)
@@ -2868,53 +2806,155 @@ namespace WinParted.Core
             return (long)(block * g.BlockSize + idx * g.InodeSize);
         }
 
-        private static List<KeyValuePair<long, long>> ParseXfsBmbtExtents(PartitionEntry part, XfsGeom g, byte[] inodeBuf, int dataForkOff, uint nextents, long maxFileSize)
+        private static void DecodeAndAppendXfsBmbtRecs(
+            PartitionEntry part, XfsGeom g, byte[] buf, int recStartOff, int count,
+            List<KeyValuePair<long, long>> runs, ref ulong logicalBlockCursor, bool includeSparseHoles)
         {
-            var runs = new List<KeyValuePair<long, long>>();
-            long remaining = maxFileSize;
-            for (uint i = 0; i < nextents && remaining > 0; i++)
+            for (int i = 0; i < count; i++)
             {
-                int rOff = dataForkOff + (int)i * 16;
-                if (rOff + 16 > inodeBuf.Length) break;
-                ulong hi = ReadBE64(inodeBuf, rOff);
-                ulong lo = ReadBE64(inodeBuf, rOff + 8);
-                ulong startBlock = ((hi & 0x1FFUL) << 43) | (lo >> 21);
+                int rOff = recStartOff + i * 16;
+                if (rOff + 16 > buf.Length) break;
+
+                ulong hi = ReadBE64(buf, rOff);
+                ulong lo = ReadBE64(buf, rOff + 8);
+                bool isUnwritten = (hi >> 63) != 0;
+                ulong startFileBlk = (hi >> 9) & 0x3FFFFFFFFFFFFFUL;
+                ulong startFsb = ((hi & 0x1FFUL) << 43) | (lo >> 21);
                 ulong blockCount = lo & 0x1FFFFFUL;
-                ulong fsbMask = (1UL << g.AgBlkLog) - 1UL;
-                ulong physBlock = (g.AgBlkLog > 0 && g.AgBlocks > 0)
-                    ? ((startBlock >> g.AgBlkLog) * g.AgBlocks + (startBlock & fsbMask))
-                    : startBlock;
-                long physOff = part.StartingOffset + (long)(physBlock * g.BlockSize);
-                long extBytes = (long)(blockCount * g.BlockSize);
-                long used = Math.Min(remaining, extBytes);
-                if (physOff >= part.StartingOffset && physOff < part.EndOffset && used > 0)
+                if (blockCount == 0) continue;
+
+                if (includeSparseHoles && startFileBlk > logicalBlockCursor)
                 {
-                    runs.Add(new KeyValuePair<long, long>(physOff, used));
-                    remaining -= used;
+                    long holeBytes = (long)((startFileBlk - logicalBlockCursor) * g.BlockSize);
+                    runs.Add(new KeyValuePair<long, long>(-1L, holeBytes));
+                    logicalBlockCursor = startFileBlk;
                 }
+
+                long extBytes = (long)(blockCount * g.BlockSize);
+                if (isUnwritten)
+                {
+                    if (includeSparseHoles)
+                        runs.Add(new KeyValuePair<long, long>(-1L, extBytes));
+                }
+                else
+                {
+                    long physOff = ConvertXfsFsbToPhysByteOffset(part, g, startFsb);
+                    if (physOff >= part.StartingOffset && physOff < part.EndOffset)
+                        runs.Add(new KeyValuePair<long, long>(physOff, Math.Min(extBytes, part.EndOffset - physOff)));
+                }
+                logicalBlockCursor = startFileBlk + blockCount;
             }
-            return runs;
         }
 
-        private static VirtualFsNode BuildXfsNodeRecursive(DiskInfo disk, PartitionEntry part, XfsGeom g, ulong ino, string name, HashSet<ulong> visited, int depth)
+        private static List<KeyValuePair<long, long>> ResolveXfsForkExtents(
+            DiskInfo disk, PartitionEntry part, XfsGeom g, byte[] inodeBuf, int dataForkOff, int forkSizeBytes,
+            byte format, uint nextents, long maxLogicalBytes, bool isFileData)
         {
-            if (depth > 24 || !visited.Add(ino)) return null;
+            var runs = new List<KeyValuePair<long, long>>();
+            ulong logicalBlockCursor = 0;
+
+            if (format == 2) // XFS_DINODE_FMT_EXTENTS
+            {
+                int maxInline = Math.Min((int)nextents, (inodeBuf.Length - dataForkOff) / 16);
+                DecodeAndAppendXfsBmbtRecs(part, g, inodeBuf, dataForkOff, maxInline, runs, ref logicalBlockCursor, isFileData);
+            }
+            else if (format == 3 && dataForkOff + 4 <= inodeBuf.Length) // XFS_DINODE_FMT_BTREE (BMbt B+tree)
+            {
+                ushort level = ReadBE16(inodeBuf, dataForkOff);
+                ushort numrecs = ReadBE16(inodeBuf, dataForkOff + 2);
+                int availFork = Math.Min(forkSizeBytes, inodeBuf.Length - dataForkOff);
+                if (level == 0)
+                {
+                    int cnt = Math.Min((int)numrecs, (availFork - 4) / 16);
+                    DecodeAndAppendXfsBmbtRecs(part, g, inodeBuf, dataForkOff + 4, cnt, runs, ref logicalBlockCursor, isFileData);
+                }
+                else
+                {
+                    int maxrecs = (availFork - 4) / 16;
+                    int ptrArrayOff = dataForkOff + 4 + maxrecs * 8;
+                    int cnt = Math.Min((int)numrecs, maxrecs);
+                    var visitedBlocks = new HashSet<ulong>();
+                    for (int p = 0; p < cnt && ptrArrayOff + (p + 1) * 8 <= inodeBuf.Length; p++)
+                    {
+                        ulong childFsb = ReadBE64(inodeBuf, ptrArrayOff + p * 8);
+                        WalkXfsBmbtBlock(disk, part, g, childFsb, runs, ref logicalBlockCursor, isFileData, visitedBlocks, 0);
+                    }
+                }
+            }
+
+            if (isFileData && maxLogicalBytes > 0)
+            {
+                ulong totalFileBlocks = ((ulong)maxLogicalBytes + g.BlockSize - 1UL) / g.BlockSize;
+                if (logicalBlockCursor < totalFileBlocks)
+                    runs.Add(new KeyValuePair<long, long>(-1L, (long)((totalFileBlocks - logicalBlockCursor) * g.BlockSize)));
+            }
+
+            return CoalesceExtents(runs);
+        }
+
+        private static void WalkXfsBmbtBlock(
+            DiskInfo disk, PartitionEntry part, XfsGeom g, ulong fsb,
+            List<KeyValuePair<long, long>> runs, ref ulong logicalBlockCursor, bool includeSparseHoles,
+            HashSet<ulong> visited, int depth)
+        {
+            if (depth > 8 || fsb == 0 || !visited.Add(fsb)) return;
+            long physOff = ConvertXfsFsbToPhysByteOffset(part, g, fsb);
+            if (physOff < part.StartingOffset || physOff + g.BlockSize > part.EndOffset) return;
+
+            byte[] blk = RawDiskEngine.ReadBytes(disk, physOff, (int)g.BlockSize);
+            if (blk.Length < 24) return;
+
+            uint magic = ReadBE32(blk, 0);
+            int hdrSize;
+            if (magic == 0x424D4150u) hdrSize = 24;      // "BMAP" (v4)
+            else if (magic == 0x424D4133u) hdrSize = 72; // "BMA3" (v5)
+            else return;
+
+            if (blk.Length < hdrSize) return;
+            ushort level = ReadBE16(blk, 4);
+            ushort numrecs = ReadBE16(blk, 6);
+
+            if (level == 0)
+            {
+                int maxLeaf = Math.Min((int)numrecs, (blk.Length - hdrSize) / 16);
+                DecodeAndAppendXfsBmbtRecs(part, g, blk, hdrSize, maxLeaf, runs, ref logicalBlockCursor, includeSparseHoles);
+            }
+            else
+            {
+                int maxInternal = (blk.Length - hdrSize) / 16;
+                int ptrBase = hdrSize + maxInternal * 8;
+                int cnt = Math.Min((int)numrecs, maxInternal);
+                for (int i = 0; i < cnt && ptrBase + (i + 1) * 8 <= blk.Length; i++)
+                {
+                    ulong childFsb = ReadBE64(blk, ptrBase + i * 8);
+                    WalkXfsBmbtBlock(disk, part, g, childFsb, runs, ref logicalBlockCursor, includeSparseHoles, visited, depth + 1);
+                }
+            }
+        }
+
+        private static VirtualFsNode BuildXfsNodeRecursive(
+            DiskInfo disk, PartitionEntry part, XfsGeom g, ulong ino, string name, HashSet<ulong> visited, int depth)
+        {
+            if (depth > 28 || !visited.Add(ino)) return null;
             long relOff = ConvertXfsInoToRelOffset(g, ino);
             if (relOff < 0 || relOff + g.InodeSize > part.PartitionLength) return null;
 
             byte[] buf = RawDiskEngine.ReadBytes(disk, part.StartingOffset + relOff, g.InodeSize);
-            if (buf.Length < 100 || ReadBE16(buf, 0) != 0x494E) return null;
+            if (buf.Length < 100 || ReadBE16(buf, 0) != 0x494E) return null; // "IN"
 
             ushort mode = ReadBE16(buf, 2);
             byte version = buf[4];
             byte format = buf[5];
+            byte forkOffUnits = buf[18]; // di_forkoff in 8-byte units (0 = entire rest of inode is data fork)
             uint mtimeSec = ReadBE32(buf, 40);
             long size = (long)ReadBE64(buf, 56);
             uint nextents = ReadBE32(buf, 76);
             int dataForkOff = (version >= 3) ? 176 : 100;
             if (dataForkOff > buf.Length) return null;
+            int forkSizeBytes = (forkOffUnits > 0) ? Math.Min(buf.Length - dataForkOff, forkOffUnits * 8) : (buf.Length - dataForkOff);
 
             bool isDir = (mode & 0xF000U) == 0x4000U;
+            bool isSym = (mode & 0xF000U) == 0xA000U;
             var node = new VirtualFsNode
             {
                 Name = name,
@@ -2922,7 +2962,7 @@ namespace WinParted.Core
                 SizeBytes = isDir ? 0 : size,
                 ContentLength = isDir ? 0 : size,
                 InodeOrObjectId = ino,
-                PermissionsString = FormatUnixMode(mode),
+                PermissionsString = isSym ? ("l" + FormatUnixMode(mode).Substring(1)) : FormatUnixMode(mode),
                 ModifiedUtc = FromUnixSeconds(mtimeSec)
             };
 
@@ -2930,23 +2970,24 @@ namespace WinParted.Core
             {
                 if (format == 1 && size >= 0)
                 {
-                    int len = (int)Math.Min(size, buf.Length - dataForkOff);
-                    if (len > 0)
-                    {
-                        byte[] inlineBytes = new byte[len];
-                        Array.Copy(buf, dataForkOff, inlineBytes, 0, len);
-                        node.InlineContent = inlineBytes;
-                        node.ContentLength = 0;
-                    }
+                    int len = (int)Math.Min(size, forkSizeBytes);
+                    byte[] inlineBytes = new byte[Math.Max(0, len)];
+                    if (len > 0) Array.Copy(buf, dataForkOff, inlineBytes, 0, len);
+                    node.InlineContent = inlineBytes;
+                    node.ContentLength = 0;
                 }
-                else if (format == 2 && nextents > 0 && size > 0)
+                else if ((format == 2 || format == 3) && size > 0)
                 {
-                    var exts = ParseXfsBmbtExtents(part, g, buf, dataForkOff, nextents, size);
+                    var exts = ResolveXfsForkExtents(disk, part, g, buf, dataForkOff, forkSizeBytes, format, nextents, size, true);
                     if (exts.Count > 0)
                     {
                         node.ContentExtents = exts;
-                        node.ContentOffset = exts[0].Key;
+                        node.ContentOffset = exts[0].Key >= 0 ? exts[0].Key : 0;
                     }
+                }
+                else if (size == 0)
+                {
+                    node.InlineContent = new byte[0];
                 }
                 return node;
             }
@@ -2961,7 +3002,7 @@ namespace WinParted.Core
                 {
                     int namelen = buf[cur++];
                     if (cur + 2 + namelen > buf.Length) break;
-                    cur += 2; // 2-byte shortform offset
+                    cur += 2;
                     string childName = Encoding.UTF8.GetString(buf, cur, namelen);
                     cur += namelen;
                     if (g.HasFtype)
@@ -2980,38 +3021,65 @@ namespace WinParted.Core
                     }
                 }
             }
-            else if (format == 2 && nextents > 0)
+            else if ((format == 2 || format == 3) && nextents > 0)
             {
-                var dirRuns = ParseXfsBmbtExtents(part, g, buf, dataForkOff, nextents, Math.Max(g.BlockSize, size));
+                // In XFS multi-block directories, leaf/free blocks sit at logical offset >= 32 GiB (XFS_DIR2_LEAF_OFFSET).
+                // ResolveXfsForkExtents with isFileData=false returns only actual allocated blocks; we filter out leaf/node blocks by magic!
+                var dirRuns = ResolveXfsForkExtents(disk, part, g, buf, dataForkOff, forkSizeBytes, format, nextents, Math.Max(g.BlockSize, size), false);
                 foreach (var run in dirRuns)
                 {
-                    byte[] blk = RawDiskEngine.ReadBytes(disk, run.Key, (int)Math.Min(65536L, run.Value));
-                    if (blk.Length < 16) continue;
-                    uint magic = ReadBE32(blk, 0);
-                    int hdrSize = (magic == 0x58444233U || magic == 0x58444433U) ? 64 : 16; // XDB3/XDD3 vs XD2B/XD2D
-                    int pos = hdrSize;
-                    while (pos + 12 <= blk.Length)
+                    if (run.Key < part.StartingOffset || run.Value <= 0) continue;
+                    long runCursor = run.Key;
+                    long runEnd = Math.Min(part.EndOffset, run.Key + Math.Min(run.Value, 4L * 1048576L));
+
+                    while (runCursor + g.BlockSize <= runEnd)
                     {
-                        ushort tag = ReadBE16(blk, pos);
-                        if (tag == 0xFFFF)
+                        byte[] blk = RawDiskEngine.ReadBytes(disk, runCursor, (int)g.BlockSize);
+                        runCursor += g.BlockSize;
+                        if (blk.Length < 16) break;
+
+                        uint magic = ReadBE32(blk, 0);
+                        bool isSingleBlockDir = (magic == 0x58443242u || magic == 0x58444233u); // XD2B / XDB3
+                        bool isMultiDataBlock = (magic == 0x58443244u || magic == 0x58444433u); // XD2D / XDD3
+                        if (!isSingleBlockDir && !isMultiDataBlock)
+                            continue; // Skip leaf/free index blocks (XD2L/XDL3/XD2F/XDF3)
+
+                        int hdrSize = (magic == 0x58444233u || magic == 0x58444433u) ? 64 : 16;
+                        int dataEnd = blk.Length;
+                        if (isSingleBlockDir && blk.Length >= hdrSize + 8)
                         {
-                            ushort freeLen = ReadBE16(blk, pos + 2);
-                            if (freeLen < 4) break;
-                            pos += ((freeLen + 7) / 8) * 8;
-                            continue;
+                            // Single-block XFS directory ends with xfs_dir2_block_tail_t (8 bytes) preceded by leaf_count * 8 bytes!
+                            uint leafCount = ReadBE32(blk, blk.Length - 8);
+                            long tailBytes = 8L + (long)leafCount * 8L;
+                            if (tailBytes > 0 && tailBytes <= blk.Length - hdrSize)
+                                dataEnd = blk.Length - (int)tailBytes;
                         }
-                        if (pos + 9 > blk.Length) break;
-                        ulong childIno = ReadBE64(blk, pos);
-                        byte nLen = blk[pos + 8];
-                        if (nLen == 0 || pos + 9 + nLen > blk.Length) break;
-                        string childName = Encoding.UTF8.GetString(blk, pos + 9, nLen);
-                        int step = 9 + nLen + (g.HasFtype ? 1 : 0) + 2; // + tag(2)
-                        step = ((step + 7) / 8) * 8;
-                        pos += Math.Max(8, step);
-                        if (!string.IsNullOrEmpty(childName) && childName != "." && childName != "..")
+
+                        int pos = hdrSize;
+                        while (pos + 8 <= dataEnd)
                         {
-                            var childNode = BuildXfsNodeRecursive(disk, part, g, childIno, childName, visited, depth + 1);
-                            if (childNode != null) node.Children.Add(childNode);
+                            ushort tag = ReadBE16(blk, pos);
+                            if (tag == 0xFFFF)
+                            {
+                                ushort freeLen = ReadBE16(blk, pos + 2);
+                                if (freeLen < 4) break;
+                                pos += ((freeLen + 7) / 8) * 8;
+                                continue;
+                            }
+                            if (pos + 11 > dataEnd) break;
+                            ulong childIno = ReadBE64(blk, pos);
+                            byte nLen = blk[pos + 8];
+                            if (nLen == 0 || pos + 9 + nLen > dataEnd) break;
+                            string childName = Encoding.UTF8.GetString(blk, pos + 9, nLen);
+                            int step = 9 + nLen + (g.HasFtype ? 1 : 0) + 2;
+                            step = ((step + 7) / 8) * 8;
+                            pos += Math.Max(8, step);
+
+                            if (!string.IsNullOrEmpty(childName) && childName != "." && childName != "..")
+                            {
+                                var childNode = BuildXfsNodeRecursive(disk, part, g, childIno, childName, visited, depth + 1);
+                                if (childNode != null) node.Children.Add(childNode);
+                            }
                         }
                     }
                 }
@@ -3020,24 +3088,18 @@ namespace WinParted.Core
             return node;
         }
 
-        /// <summary>
-        /// Parses an ISO9660 Primary Volume Descriptor (and optional Joliet SVD) at <c>+0x8000</c>
-        /// to recursively build the optical/live ISO directory tree with optional Rock Ridge <c>NM</c> names.
-        /// </summary>
+        // =========================================================================
+        // 5. ISO9660 / Joliet / Rock Ridge with Multi-Extent (>4 GiB) File Support
+        // =========================================================================
+
         private static void ParseIso9660Volume(DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol)
         {
-            if (part.PartitionLength < 0x9800L)
-            {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
-                return;
-            }
+            if (part.PartitionLength < 0x8800L)
+                throw new InvalidDataException("Partition too small for ISO9660 Primary Volume Descriptor.");
 
-            byte[] pvd = RawDiskEngine.ReadBytes(disk, part.StartingOffset + 0x8000L, 4096);
+            byte[] pvd = RawDiskEngine.ReadBytes(disk, part.StartingOffset + 0x8000L, (int)Math.Min(16384L, part.PartitionLength - 0x8000L));
             if (pvd.Length < 2048 || pvd[0] != 1 || !MatchesAscii(pvd, 1, "CD001"))
-            {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
-                return;
-            }
+                throw new InvalidDataException("ISO9660 Primary Volume Descriptor ('CD001') not found at +32 KiB.");
 
             ushort logicalBlockSize = BitConverter.ToUInt16(pvd, 0x80);
             if (logicalBlockSize < 512 || logicalBlockSize > 4096) logicalBlockSize = 2048;
@@ -3045,17 +3107,21 @@ namespace WinParted.Core
             uint rootLba = BitConverter.ToUInt32(pvd, 0x9C + 2);
             uint rootLen = BitConverter.ToUInt32(pvd, 0x9C + 10);
 
-            // Prefer Joliet SVD at +0x8800 if present and non-empty
             bool isJoliet = false;
-            if (pvd.Length >= 2048 + 190 && pvd[2048] == 2 && MatchesAscii(pvd, 2049, "CD001") && pvd[2048 + 88] == (byte)'%')
+            for (int off = 2048; off + 2048 <= pvd.Length; off += 2048)
             {
-                uint jLba = BitConverter.ToUInt32(pvd, 2048 + 0x9C + 2);
-                uint jLen = BitConverter.ToUInt32(pvd, 2048 + 0x9C + 10);
-                if (jLba >= 16 && jLen >= 34 && (long)jLba * logicalBlockSize < part.PartitionLength)
+                if (pvd[off] == 255) break;
+                if (pvd[off] == 2 && MatchesAscii(pvd, off + 1, "CD001") && pvd[off + 88] == (byte)'%')
                 {
-                    rootLba = jLba;
-                    rootLen = jLen;
-                    isJoliet = true;
+                    uint jLba = BitConverter.ToUInt32(pvd, off + 0x9C + 2);
+                    uint jLen = BitConverter.ToUInt32(pvd, off + 0x9C + 10);
+                    if (jLba >= 16 && jLen >= 34 && (long)jLba * logicalBlockSize < part.PartitionLength)
+                    {
+                        rootLba = jLba;
+                        rootLen = jLen;
+                        isJoliet = true;
+                        break;
+                    }
                 }
             }
 
@@ -3074,11 +3140,6 @@ namespace WinParted.Core
 
             var visited = new HashSet<uint>();
             ParseIsoDirectoryExtent(disk, part, root, rootLba, rootLen, logicalBlockSize, isJoliet, visited, 0);
-            if (root.Children.Count == 0)
-            {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
-                return;
-            }
 
             SortAndAssignPaths(root, "/");
             vol.SuperblockSummary = string.Format(
@@ -3096,11 +3157,15 @@ namespace WinParted.Core
         {
             if (depth > 24 || dirLen == 0 || !visited.Add(dirLba)) return;
             long relOff = (long)dirLba * blockSize;
-            int readLen = (int)Math.Min(1048576L, Math.Min((long)dirLen, part.PartitionLength - relOff));
+            int readLen = (int)Math.Min(2L * 1048576L, Math.Min((long)dirLen, part.PartitionLength - relOff));
             if (relOff < 0 || readLen < 34) return;
 
             byte[] dir = RawDiskEngine.ReadBytes(disk, part.StartingOffset + relOff, readLen);
             int pos = 0;
+
+            // Multi-extent accumulator for ISO9660 Level 3 files > 4 GiB (flags bit 7 == 0x80)
+            VirtualFsNode multiExtentNode = null;
+
             while (pos < dir.Length)
             {
                 byte recLen = dir[pos];
@@ -3129,7 +3194,6 @@ namespace WinParted.Core
                     ? Encoding.BigEndianUnicode.GetString(dir, pos + 33, nameLen & ~1).TrimEnd('\0')
                     : Encoding.ASCII.GetString(dir, pos + 33, nameLen).TrimEnd('\0');
 
-                // Check optional Rock Ridge NM entry in System Use area
                 int suStart = 33 + nameLen + ((nameLen & 1) == 0 ? 1 : 0);
                 if (!isJoliet && suStart + 5 <= recLen)
                 {
@@ -3144,14 +3208,52 @@ namespace WinParted.Core
                             rrName.Append(Encoding.UTF8.GetString(dir, su + 5, suLen - 5));
                         su += suLen;
                     }
-                    if (rrName.Length > 0)
-                        name = rrName.ToString();
+                    if (rrName.Length > 0) name = rrName.ToString();
                 }
 
                 int semiIdx = name.IndexOf(';');
                 if (semiIdx > 0) name = name.Substring(0, semiIdx);
 
                 bool isDir = (flags & 0x02) != 0;
+                bool hasMoreExtents = !isDir && ((flags & 0x80) != 0);
+                long absOff = part.StartingOffset + (long)extLba * blockSize;
+
+                if (!isDir && (multiExtentNode != null || hasMoreExtents))
+                {
+                    if (multiExtentNode == null || !string.Equals(multiExtentNode.Name, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        multiExtentNode = new VirtualFsNode
+                        {
+                            Name = name,
+                            IsDirectory = false,
+                            SizeBytes = 0,
+                            InodeOrObjectId = extLba,
+                            PermissionsString = "-r--r--r--",
+                            ContentOffset = absOff,
+                            ContentLength = 0,
+                            ContentExtents = new List<KeyValuePair<long, long>>()
+                        };
+                        parent.Children.Add(multiExtentNode);
+                    }
+
+                    if (dataLen > 0 && absOff >= part.StartingOffset && absOff < part.EndOffset)
+                    {
+                        long clamp = Math.Min((long)dataLen, part.EndOffset - absOff);
+                        multiExtentNode.ContentExtents.Add(new KeyValuePair<long, long>(absOff, clamp));
+                        multiExtentNode.SizeBytes += clamp;
+                        multiExtentNode.ContentLength = multiExtentNode.SizeBytes;
+                    }
+
+                    if (!hasMoreExtents)
+                    {
+                        multiExtentNode.ContentExtents = CoalesceExtents(multiExtentNode.ContentExtents);
+                        multiExtentNode = null;
+                    }
+                    pos += recLen;
+                    continue;
+                }
+
+                multiExtentNode = null;
                 var child = new VirtualFsNode
                 {
                     Name = name,
@@ -3159,7 +3261,7 @@ namespace WinParted.Core
                     SizeBytes = isDir ? 0 : (long)dataLen,
                     InodeOrObjectId = extLba,
                     PermissionsString = isDir ? "dr-xr-xr-x" : "-r--r--r--",
-                    ContentOffset = isDir ? 0 : (part.StartingOffset + (long)extLba * blockSize),
+                    ContentOffset = isDir ? 0 : absOff,
                     ContentLength = isDir ? 0 : (long)dataLen
                 };
                 parent.Children.Add(child);
@@ -3170,6 +3272,10 @@ namespace WinParted.Core
                 pos += recLen;
             }
         }
+
+        // =========================================================================
+        // 6. Apple APFS Container/Volume with Full decmpfs (Zlib / LZVN / LZFSE)
+        // =========================================================================
 
         private sealed class ApfsInodeInfo
         {
@@ -3201,6 +3307,19 @@ namespace WinParted.Core
             public ulong PhysBlock;
         }
 
+        private sealed class ApfsDecmpfsInfo
+        {
+            public uint CompressionType;
+            public ulong UncompressedSize;
+            public byte[] InlinePayload; // Bytes after 16B decmpfs header
+        }
+
+        private sealed class ApfsXattrDstreamRef
+        {
+            public ulong XattrObjId;
+            public ulong SizeBytes;
+        }
+
         private sealed class ApfsParsedVolume
         {
             public string VolumeName;
@@ -3212,10 +3331,6 @@ namespace WinParted.Core
             public VirtualFsNode RootNode;
         }
 
-        /// <summary>
-        /// Navigates multi-level APFS Object Map (<c>OMAP</c>) B-trees to translate virtual object IDs
-        /// (at or below a checkpoint transaction <c>xid</c>) into physical block addresses.
-        /// </summary>
         private sealed class ApfsOmapReader
         {
             private readonly DiskInfo _disk;
@@ -3317,7 +3432,6 @@ namespace WinParted.Core
                     return;
                 }
 
-                // Internal OMAP node: select last child whose key.ok_oid <= targetOid
                 int chosen = -1;
                 ulong chosenKeyOid = 0;
                 for (int i = 0; i < count; i++)
@@ -3332,10 +3446,7 @@ namespace WinParted.Core
                         chosen = i;
                         chosenKeyOid = kOid;
                     }
-                    else
-                    {
-                        break;
-                    }
+                    else break;
                 }
                 if (chosen < 0) return;
 
@@ -3393,18 +3504,17 @@ namespace WinParted.Core
             return (ck1 << 32) | ck0;
         }
 
-        internal static void WriteApfsFletcher64(byte[] buf, int offset, int len)
-        {
-            ulong cksum = ComputeApfsFletcher64(buf, offset, len);
-            BitConverter.GetBytes(cksum).CopyTo(buf, offset);
-        }
-
         internal static bool VerifyApfsFletcher64(byte[] buf, int len)
         {
-            if (buf == null || len < 16 || len > buf.Length) return false;
-            ulong stored = BitConverter.ToUInt64(buf, 0);
+            return VerifyApfsFletcher64(buf, 0, len);
+        }
+
+        internal static bool VerifyApfsFletcher64(byte[] buf, int offset, int len)
+        {
+            if (buf == null || offset < 0 || len < 16 || offset + len > buf.Length) return false;
+            ulong stored = BitConverter.ToUInt64(buf, offset);
             ulong sum1, sum2;
-            AccumulateApfsFletcher64(buf, 0, len, out sum1, out sum2);
+            AccumulateApfsFletcher64(buf, offset, len, out sum1, out sum2);
             if (stored == 0 && (sum1 != 0 || sum2 != 0)) return false;
             ulong ck0 = stored & 0xFFFFFFFFUL;
             ulong ck1 = stored >> 32;
@@ -3457,32 +3567,19 @@ namespace WinParted.Core
             }
         }
 
-        /// <summary>
-        /// Parses an Apple APFS Container (<c>NXSB</c>) or Volume (<c>APSB</c>), resolving checkpoints,
-        /// Container/Volume OMAP B-trees, File-System B-trees, multi-extent file runs, and inline <c>decmpfs</c>.
-        /// </summary>
         private static void ParseApfsVolume(DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol)
         {
             if (part.PartitionLength < 4096L)
-            {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
-                return;
-            }
+                throw new InvalidDataException("Partition too small for APFS container.");
 
             byte[] blk0 = RawDiskEngine.ReadBytes(disk, part.StartingOffset, 4096);
             if (blk0.Length < 0x100)
-            {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
-                return;
-            }
+                throw new InvalidDataException("Short read on APFS block 0.");
 
             bool isContainer = MatchesAscii(blk0, 0x20, "NXSB");
             bool isDirectVol = MatchesAscii(blk0, 0x20, "APSB");
             if (!isContainer && !isDirectVol)
-            {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
-                return;
-            }
+                throw new InvalidDataException("APFS container ('NXSB') or volume ('APSB') magic not found.");
 
             int blockSize = 4096;
             if (isContainer)
@@ -3497,30 +3594,18 @@ namespace WinParted.Core
             vol.BlockSize = blockSize;
             ulong totalBlocks = (ulong)(part.PartitionLength / blockSize);
             if (totalBlocks == 0)
-            {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
-                return;
-            }
+                throw new InvalidDataException("APFS container reports 0 blocks.");
 
             if (isDirectVol)
             {
                 byte[] directBlk = (blk0.Length >= blockSize) ? blk0 : ReadApfsBlock(disk, part, 0, blockSize);
-                if (directBlk == null)
-                {
-                    ParseCatalogOrMetadataVolume(disk, part, vol);
-                    return;
-                }
                 var parsedDirect = ParseSingleApfsVolume(disk, part, directBlk, blockSize, totalBlocks);
                 if (parsedDirect == null || parsedDirect.RootNode == null)
-                {
-                    ParseCatalogOrMetadataVolume(disk, part, vol);
-                    return;
-                }
-                FinalizeMountedApfsTree(vol, part, blockSize, totalBlocks, new List<ApfsParsedVolume> { parsedDirect });
+                    throw new InvalidDataException("APFS direct volume could not be parsed.");
+                FinalizeMountedApfsTree(vol, blockSize, totalBlocks, new List<ApfsParsedVolume> { parsedDirect });
                 return;
             }
 
-            // Collect NXSB checkpoint superblocks sorted by descending o_xid, falling back to blk0
             var nxsbCandidates = CollectApfsNxsbCandidates(disk, part, blk0, blockSize, totalBlocks);
             List<ApfsParsedVolume> parsedVolumes = null;
 
@@ -3528,10 +3613,7 @@ namespace WinParted.Core
             {
                 byte[] nxsb = nxsbCandidates[c];
                 ulong nxBlockCount = BitConverter.ToUInt64(nxsb, 0x28);
-                if (nxBlockCount > 0 && nxBlockCount < totalBlocks)
-                    vol.TotalBlocks = (long)nxBlockCount;
-                else
-                    vol.TotalBlocks = (long)totalBlocks;
+                vol.TotalBlocks = (nxBlockCount > 0 && nxBlockCount < totalBlocks) ? (long)nxBlockCount : (long)totalBlocks;
 
                 var candidateVols = ResolveApfsVolumesFromContainer(disk, part, nxsb, blockSize, totalBlocks);
                 if (candidateVols.Count == 0) continue;
@@ -3553,10 +3635,7 @@ namespace WinParted.Core
             }
 
             if (parsedVolumes == null || parsedVolumes.Count == 0)
-            {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
-                return;
-            }
+                throw new InvalidDataException("APFS container holds no readable APFS volumes.");
 
             bool hasAnyContent = false;
             bool anyEncrypted = false;
@@ -3570,13 +3649,12 @@ namespace WinParted.Core
 
             if (!hasAnyContent)
             {
-                ParseCatalogOrMetadataVolume(disk, part, vol);
                 if (anyEncrypted)
-                    vol.SuperblockSummary = "Apple APFS Encrypted Container (FileVault / Hardware Crypto) | Read-Only Metadata";
-                return;
+                    throw new NotSupportedException("APFS container is encrypted with FileVault / hardware encryption and cannot be mounted without decryption keys.");
+                throw new InvalidDataException("APFS container volumes contained no readable filesystem B-tree entries.");
             }
 
-            FinalizeMountedApfsTree(vol, part, blockSize, totalBlocks, parsedVolumes);
+            FinalizeMountedApfsTree(vol, blockSize, totalBlocks, parsedVolumes);
         }
 
         private static List<byte[]> CollectApfsNxsbCandidates(DiskInfo disk, PartitionEntry part, byte[] blk0, int blockSize, ulong totalBlocks)
@@ -3601,9 +3679,9 @@ namespace WinParted.Core
                     {
                         int off = b * blockSize;
                         if (!MatchesAscii(batch, off + 0x20, "NXSB")) continue;
+                        if (!VerifyApfsFletcher64(batch, off, blockSize)) continue;
                         byte[] single = new byte[blockSize];
                         Array.Copy(batch, off, single, 0, blockSize);
-                        if (!VerifyApfsFletcher64(single, blockSize)) continue;
                         ulong xid = BitConverter.ToUInt64(single, 0x10);
                         if (seenXid.Add(xid))
                             candidates.Add(single);
@@ -3624,10 +3702,6 @@ namespace WinParted.Core
             return candidates;
         }
 
-        /// <summary>
-        /// Inspects an APFS container (<c>NXSB</c>) or volume (<c>APSB</c>) to extract the preferred
-        /// non-System-internal volume label, UUID, and allocated container used bytes for UI display.
-        /// </summary>
         internal static bool TryReadApfsVolumeMetadata(
             DiskInfo disk, PartitionEntry part, byte[] header0,
             out string volLabel, out string volUuid, out long volUsedBytes)
@@ -3692,10 +3766,7 @@ namespace WinParted.Core
                     byte[] uBytes = new byte[16];
                     Array.Copy(apsb, 0xF0, uBytes, 0, 16);
                     bool nonZeroUuid = false;
-                    for (int k = 0; k < 16; k++)
-                    {
-                        if (uBytes[k] != 0) { nonZeroUuid = true; break; }
-                    }
+                    for (int k = 0; k < 16; k++) { if (uBytes[k] != 0) { nonZeroUuid = true; break; } }
                     string uuid = nonZeroUuid ? FormatRfcUuidFromBytes(uBytes) : string.Empty;
 
                     bool isSysVol =
@@ -3758,7 +3829,6 @@ namespace WinParted.Core
                     apsbBlocks.Add(apsb);
             }
 
-            // Fallback scan of checkpoint data area / early container blocks if container OMAP yielded nothing
             if (apsbBlocks.Count == 0)
             {
                 ulong dataBase = (ulong)BitConverter.ToInt64(nxsb, 0x78);
@@ -3781,9 +3851,9 @@ namespace WinParted.Core
                         {
                             int off = b * blockSize;
                             if (!MatchesAscii(batch, off + 0x20, "APSB")) continue;
+                            if (!VerifyApfsFletcher64(batch, off, blockSize)) continue;
                             byte[] single = new byte[blockSize];
                             Array.Copy(batch, off, single, 0, blockSize);
-                            if (!VerifyApfsFletcher64(single, blockSize)) continue;
                             ulong oOid = BitConverter.ToUInt64(single, 0x08);
                             ulong oXid = BitConverter.ToUInt64(single, 0x10);
                             byte[] existing;
@@ -3824,9 +3894,7 @@ namespace WinParted.Core
             int nameEnd = 0x2C0;
             while (nameEnd < 0x3C0 && nameEnd < apsb.Length && apsb[nameEnd] != 0)
                 nameEnd++;
-            string volName = (nameEnd > 0x2C0)
-                ? Encoding.UTF8.GetString(apsb, 0x2C0, nameEnd - 0x2C0).Trim()
-                : string.Empty;
+            string volName = (nameEnd > 0x2C0) ? Encoding.UTF8.GetString(apsb, 0x2C0, nameEnd - 0x2C0).Trim() : string.Empty;
 
             byte[] uuidBytes = new byte[16];
             Array.Copy(apsb, 0xF0, uuidBytes, 0, 16);
@@ -3857,13 +3925,14 @@ namespace WinParted.Core
             var dirLinks = new List<ApfsDirLink>();
             var extentsByPrivId = new Dictionary<ulong, List<ApfsExtentEntry>>();
             var symlinksByIno = new Dictionary<ulong, string>();
-            var inlineByIno = new Dictionary<ulong, byte[]>();
-            var decmpfsSizeByIno = new Dictionary<ulong, ulong>();
+            var decmpfsByIno = new Dictionary<ulong, ApfsDecmpfsInfo>();
+            var rsrcInlineByIno = new Dictionary<ulong, byte[]>();
+            var rsrcDstreamByIno = new Dictionary<ulong, ApfsXattrDstreamRef>();
             var visitedTreeNodes = new HashSet<ulong>();
 
             CollectApfsFsTreeNodes(
                 disk, part, volOmap, rootTreePhys, blockSize, totalBlocks, false,
-                inodes, dirLinks, extentsByPrivId, symlinksByIno, inlineByIno, decmpfsSizeByIno,
+                inodes, dirLinks, extentsByPrivId, symlinksByIno, decmpfsByIno, rsrcInlineByIno, rsrcDstreamByIno,
                 visitedTreeNodes, 0);
 
             parsed.ParsedInodeCount = inodes.Count;
@@ -3872,7 +3941,7 @@ namespace WinParted.Core
                 return parsed;
 
             parsed.RootNode = AssembleApfsVolumeTree(
-                part, blockSize, inodes, dirLinks, extentsByPrivId, symlinksByIno, inlineByIno, decmpfsSizeByIno);
+                disk, part, blockSize, inodes, dirLinks, extentsByPrivId, symlinksByIno, decmpfsByIno, rsrcInlineByIno, rsrcDstreamByIno);
             return parsed;
         }
 
@@ -3890,8 +3959,9 @@ namespace WinParted.Core
             List<ApfsDirLink> dirLinks,
             Dictionary<ulong, List<ApfsExtentEntry>> extentsByPrivId,
             Dictionary<ulong, string> symlinksByIno,
-            Dictionary<ulong, byte[]> inlineByIno,
-            Dictionary<ulong, ulong> decmpfsSizeByIno,
+            Dictionary<ulong, ApfsDecmpfsInfo> decmpfsByIno,
+            Dictionary<ulong, byte[]> rsrcInlineByIno,
+            Dictionary<ulong, ApfsXattrDstreamRef> rsrcDstreamByIno,
             HashSet<ulong> visitedNodes, int depth)
         {
             if (depth > 12 || visitedNodes.Count >= 16384 || nodePhys == 0 || nodePhys >= totalBlocks) return;
@@ -3942,7 +4012,7 @@ namespace WinParted.Core
                     {
                         CollectApfsFsTreeNodes(
                             disk, part, volOmap, childPhys, blockSize, totalBlocks, isHashed,
-                            inodes, dirLinks, extentsByPrivId, symlinksByIno, inlineByIno, decmpfsSizeByIno,
+                            inodes, dirLinks, extentsByPrivId, symlinksByIno, decmpfsByIno, rsrcInlineByIno, rsrcDstreamByIno,
                             visitedNodes, depth + 1);
                     }
                 }
@@ -3961,26 +4031,17 @@ namespace WinParted.Core
                 int recType = (int)(hdr >> 60);
 
                 if (recType == 3 && vLen >= 92)
-                {
                     ParseApfsInodeRecord(node, objId, vPos, vLen, inodes);
-                }
                 else if (recType == 9 && kLen >= 11 && vLen >= 18)
-                {
                     ParseApfsDirRecord(node, objId, kPos, kLen, vPos, isHashed, dirLinks);
-                }
                 else if (recType == 8 && kLen >= 16 && vLen >= 24)
-                {
                     ParseApfsFileExtentRecord(node, objId, kPos, vPos, extentsByPrivId);
-                }
                 else if (recType == 4 && kLen >= 11 && vLen >= 4)
-                {
-                    ParseApfsXattrRecord(node, objId, kPos, kLen, vPos, vLen, symlinksByIno, inlineByIno, decmpfsSizeByIno);
-                }
+                    ParseApfsXattrRecord(node, objId, kPos, kLen, vPos, vLen, symlinksByIno, decmpfsByIno, rsrcInlineByIno, rsrcDstreamByIno);
             }
         }
 
-        private static void ParseApfsInodeRecord(
-            byte[] node, ulong objId, int vPos, int vLen, Dictionary<ulong, ApfsInodeInfo> inodes)
+        private static void ParseApfsInodeRecord(byte[] node, ulong objId, int vPos, int vLen, Dictionary<ulong, ApfsInodeInfo> inodes)
         {
             ulong parentId = BitConverter.ToUInt64(node, vPos + 0x00);
             ulong privateId = BitConverter.ToUInt64(node, vPos + 0x08);
@@ -4014,51 +4075,30 @@ namespace WinParted.Core
                         if (dataCursor + xSize > vPos + vLen) break;
 
                         if (xType == 4 && xSize > 0)
-                        {
                             info.Name = Encoding.UTF8.GetString(node, dataCursor, xSize).TrimEnd('\0');
-                        }
                         else if (xType == 8 && xSize >= 8)
                         {
                             info.DstreamSize = BitConverter.ToUInt64(node, dataCursor);
                             info.HasDstream = true;
                         }
-
                         dataCursor += (xSize + 7) & ~7;
                     }
                 }
             }
-
             inodes[objId] = info;
         }
 
-        private static void ParseApfsDirRecord(
-            byte[] node, ulong parentId, int kPos, int kLen, int vPos, bool isHashed, List<ApfsDirLink> dirLinks)
+        private static void ParseApfsDirRecord(byte[] node, ulong parentId, int kPos, int kLen, int vPos, bool isHashed, List<ApfsDirLink> dirLinks)
         {
             int nameOff;
             int nameLen;
 
             int hashedLen = (int)(BitConverter.ToUInt32(node, kPos + 8) & 0x3FFU);
             int unhashedLen = BitConverter.ToUInt16(node, kPos + 8);
-            if (kLen >= 12 && 12 + hashedLen == kLen)
-            {
-                nameOff = kPos + 12;
-                nameLen = hashedLen;
-            }
-            else if (kLen >= 10 && 10 + unhashedLen == kLen)
-            {
-                nameOff = kPos + 10;
-                nameLen = unhashedLen;
-            }
-            else if (isHashed && kLen >= 12)
-            {
-                nameOff = kPos + 12;
-                nameLen = Math.Min(kLen - 12, Math.Max(0, hashedLen));
-            }
-            else
-            {
-                nameOff = kPos + 10;
-                nameLen = Math.Min(kLen - 10, Math.Max(0, unhashedLen));
-            }
+            if (kLen >= 12 && 12 + hashedLen == kLen) { nameOff = kPos + 12; nameLen = hashedLen; }
+            else if (kLen >= 10 && 10 + unhashedLen == kLen) { nameOff = kPos + 10; nameLen = unhashedLen; }
+            else if (isHashed && kLen >= 12) { nameOff = kPos + 12; nameLen = Math.Min(kLen - 12, Math.Max(0, hashedLen)); }
+            else { nameOff = kPos + 10; nameLen = Math.Min(kLen - 10, Math.Max(0, unhashedLen)); }
 
             if (nameLen <= 0 || nameOff + nameLen > node.Length) return;
             string name = Encoding.UTF8.GetString(node, nameOff, nameLen).TrimEnd('\0');
@@ -4079,8 +4119,7 @@ namespace WinParted.Core
             });
         }
 
-        private static void ParseApfsFileExtentRecord(
-            byte[] node, ulong privId, int kPos, int vPos, Dictionary<ulong, List<ApfsExtentEntry>> extentsByPrivId)
+        private static void ParseApfsFileExtentRecord(byte[] node, ulong privId, int kPos, int vPos, Dictionary<ulong, List<ApfsExtentEntry>> extentsByPrivId)
         {
             ulong logicalAddr = BitConverter.ToUInt64(node, kPos + 8);
             ulong lenAndFlags = BitConverter.ToUInt64(node, vPos + 0);
@@ -4094,107 +4133,102 @@ namespace WinParted.Core
                 list = new List<ApfsExtentEntry>();
                 extentsByPrivId[privId] = list;
             }
-            list.Add(new ApfsExtentEntry
-            {
-                LogicalAddr = logicalAddr,
-                LengthBytes = lenBytes,
-                PhysBlock = physBlock
-            });
+            list.Add(new ApfsExtentEntry { LogicalAddr = logicalAddr, LengthBytes = lenBytes, PhysBlock = physBlock });
         }
 
         private static void ParseApfsXattrRecord(
             byte[] node, ulong ino, int kPos, int kLen, int vPos, int vLen,
             Dictionary<ulong, string> symlinksByIno,
-            Dictionary<ulong, byte[]> inlineByIno,
-            Dictionary<ulong, ulong> decmpfsSizeByIno)
+            Dictionary<ulong, ApfsDecmpfsInfo> decmpfsByIno,
+            Dictionary<ulong, byte[]> rsrcInlineByIno,
+            Dictionary<ulong, ApfsXattrDstreamRef> rsrcDstreamByIno)
         {
             ushort nameLen = BitConverter.ToUInt16(node, kPos + 8);
             if (10 + nameLen > kLen) return;
             string xName = Encoding.UTF8.GetString(node, kPos + 10, nameLen).TrimEnd('\0');
             ushort flags = BitConverter.ToUInt16(node, vPos + 0);
             ushort dataLen = BitConverter.ToUInt16(node, vPos + 2);
-            if ((flags & 2) == 0 || vPos + 4 + dataLen > node.Length) return;
 
-            if (xName == "com.apple.fs.symlink" && dataLen > 0)
-            {
-                symlinksByIno[ino] = Encoding.UTF8.GetString(node, vPos + 4, dataLen).TrimEnd('\0');
-            }
-            else if (xName == "com.apple.decmpfs" && dataLen >= 16)
-            {
-                int dOff = vPos + 4;
-                uint magic = BitConverter.ToUInt32(node, dOff);
-                if (magic != 0x636D7066U) return; // 'fpmc'
-                uint compType = BitConverter.ToUInt32(node, dOff + 4);
-                ulong uncompSize = BitConverter.ToUInt64(node, dOff + 8);
-                decmpfsSizeByIno[ino] = uncompSize;
+            bool isEmbedded = (flags & 0x0002) != 0;
+            bool isDstream = (flags & 0x0001) != 0;
 
-                int payloadOff = dOff + 16;
-                int payloadLen = dataLen - 16;
-                if (compType == 3 && payloadLen >= 1)
+            if (isEmbedded && vPos + 4 + dataLen <= node.Length)
+            {
+                if (xName == "com.apple.fs.symlink" && dataLen > 0)
                 {
-                    if (node[payloadOff] == 0xFF)
-                    {
-                        int rawLen = (int)Math.Min((ulong)(payloadLen - 1), uncompSize);
-                        byte[] literal = new byte[rawLen];
-                        Array.Copy(node, payloadOff + 1, literal, 0, rawLen);
-                        inlineByIno[ino] = literal;
-                    }
-                    else if (payloadLen >= 3 && node[payloadOff] == 0x78)
-                    {
-                        byte[] decompressed = TryDecompressZlibSlice(node, payloadOff + 2, payloadLen - 2, (int)Math.Min(uncompSize, 16L * 1048576L));
-                        if (decompressed != null)
-                            inlineByIno[ino] = decompressed;
-                    }
+                    symlinksByIno[ino] = Encoding.UTF8.GetString(node, vPos + 4, dataLen).TrimEnd('\0');
                 }
+                else if (xName == "com.apple.decmpfs" && dataLen >= 16)
+                {
+                    int dOff = vPos + 4;
+                    if (BitConverter.ToUInt32(node, dOff) != 0x636D7066U) return; // 'fpmc'
+                    uint compType = BitConverter.ToUInt32(node, dOff + 4);
+                    ulong uncompSize = BitConverter.ToUInt64(node, dOff + 8);
+                    int pLen = dataLen - 16;
+                    byte[] inl = new byte[Math.Max(0, pLen)];
+                    if (pLen > 0) Array.Copy(node, dOff + 16, inl, 0, pLen);
+                    decmpfsByIno[ino] = new ApfsDecmpfsInfo
+                    {
+                        CompressionType = compType,
+                        UncompressedSize = uncompSize,
+                        InlinePayload = inl
+                    };
+                }
+                else if (xName == "com.apple.ResourceFork" && dataLen > 0)
+                {
+                    byte[] rf = new byte[dataLen];
+                    Array.Copy(node, vPos + 4, rf, 0, dataLen);
+                    rsrcInlineByIno[ino] = rf;
+                }
+            }
+            else if (isDstream && xName == "com.apple.ResourceFork" && vLen >= 52 && vPos + 20 <= node.Length)
+            {
+                // j_xattr_dstream_t: xattr_obj_id(8B) + j_dstream_t(size 8B, alloced 8B, ...)
+                ulong xObjId = BitConverter.ToUInt64(node, vPos + 4);
+                ulong xSize = BitConverter.ToUInt64(node, vPos + 12);
+                if (xObjId > 0 && xSize > 0)
+                    rsrcDstreamByIno[ino] = new ApfsXattrDstreamRef { XattrObjId = xObjId, SizeBytes = xSize };
             }
         }
 
-        private static byte[] TryDecompressZlibSlice(byte[] buf, int offset, int count, int expectedHint)
+        private static byte[] ReadApfsExtentsIntoMemory(DiskInfo disk, PartitionEntry part, int blockSize, List<ApfsExtentEntry> exts, long totalSize)
         {
-            if (buf == null || count <= 0 || offset + count > buf.Length) return null;
-            try
+            if (exts == null || exts.Count == 0 || totalSize <= 0) return new byte[0];
+            int cap = (int)Math.Min(totalSize, 128L * 1048576L);
+            var sorted = new List<ApfsExtentEntry>(exts);
+            sorted.Sort(delegate(ApfsExtentEntry a, ApfsExtentEntry b) { return a.LogicalAddr.CompareTo(b.LogicalAddr); });
+
+            byte[] buf = new byte[cap];
+            for (int i = 0; i < sorted.Count; i++)
             {
-                using (var src = new MemoryStream(buf, offset, count, false))
-                using (var def = new DeflateStream(src, CompressionMode.Decompress))
-                using (var outMs = new MemoryStream(Math.Max(256, expectedHint)))
-                {
-                    byte[] tmp = new byte[8192];
-                    int r;
-                    while ((r = def.Read(tmp, 0, tmp.Length)) > 0)
-                    {
-                        outMs.Write(tmp, 0, r);
-                        if (outMs.Length > 32L * 1048576L) break;
-                    }
-                    return outMs.ToArray();
-                }
+                long logStart = (long)sorted[i].LogicalAddr;
+                if (logStart >= cap) break;
+                int toCopy = (int)Math.Min(sorted[i].LengthBytes, cap - logStart);
+                if (toCopy <= 0 || sorted[i].PhysBlock == 0) continue;
+
+                long physOff = part.StartingOffset + (long)(sorted[i].PhysBlock * (ulong)blockSize);
+                if (physOff < part.StartingOffset || physOff + toCopy > part.EndOffset) continue;
+                byte[] chunk = RawDiskEngine.ReadBytes(disk, physOff, toCopy);
+                Array.Copy(chunk, 0, buf, (int)logStart, Math.Min(toCopy, chunk.Length));
             }
-            catch
-            {
-                return null;
-            }
+            return buf;
         }
 
         private static VirtualFsNode BuildApfsNodeFromInode(
-            PartitionEntry part, int blockSize, ulong ino, string name, byte dtType, DateTime fallbackDate,
+            DiskInfo disk, PartitionEntry part, int blockSize, ulong ino, string name, byte dtType, DateTime fallbackDate,
             Dictionary<ulong, ApfsInodeInfo> inodes,
             Dictionary<ulong, List<ApfsExtentEntry>> extentsByPrivId,
             Dictionary<ulong, string> symlinksByIno,
-            Dictionary<ulong, byte[]> inlineByIno,
-            Dictionary<ulong, ulong> decmpfsSizeByIno)
+            Dictionary<ulong, ApfsDecmpfsInfo> decmpfsByIno,
+            Dictionary<ulong, byte[]> rsrcInlineByIno,
+            Dictionary<ulong, ApfsXattrDstreamRef> rsrcDstreamByIno)
         {
             ApfsInodeInfo meta;
             inodes.TryGetValue(ino, out meta);
 
-            bool isDir = (meta != null && meta.Mode != 0)
-                ? ((meta.Mode & 0xF000U) == 0x4000U)
-                : (dtType == 4);
-            bool isSymlink = (meta != null && meta.Mode != 0)
-                ? ((meta.Mode & 0xF000U) == 0xA000U)
-                : (dtType == 10);
-
-            ushort mode = (meta != null && meta.Mode != 0)
-                ? meta.Mode
-                : (isDir ? (ushort)0x41ED : (ushort)0x81A4);
+            bool isDir = (meta != null && meta.Mode != 0) ? ((meta.Mode & 0xF000U) == 0x4000U) : (dtType == 4);
+            bool isSymlink = (meta != null && meta.Mode != 0) ? ((meta.Mode & 0xF000U) == 0xA000U) : (dtType == 10);
+            ushort mode = (meta != null && meta.Mode != 0) ? meta.Mode : (isDir ? (ushort)0x41ED : (ushort)0x81A4);
 
             var node = new VirtualFsNode
             {
@@ -4208,25 +4242,57 @@ namespace WinParted.Core
             if (isDir)
                 return node;
 
-            ulong privId = (meta != null && meta.PrivateId != 0) ? meta.PrivateId : ino;
-            byte[] inlineData;
             string symTarget;
-            if (inlineByIno.TryGetValue(ino, out inlineData))
-            {
-                node.InlineContent = inlineData;
-                node.SizeBytes = inlineData.Length;
-                node.ContentLength = 0;
-                return node;
-            }
             if (isSymlink && symlinksByIno.TryGetValue(ino, out symTarget))
             {
                 byte[] symBytes = Encoding.UTF8.GetBytes(symTarget);
                 node.InlineContent = symBytes;
                 node.SizeBytes = symBytes.Length;
-                node.ContentLength = 0;
                 return node;
             }
 
+            ApfsDecmpfsInfo decInfo;
+            if (decmpfsByIno.TryGetValue(ino, out decInfo) && decInfo != null)
+            {
+                node.SizeBytes = (long)Math.Min((ulong)long.MaxValue, decInfo.UncompressedSize);
+                node.ContentLength = node.SizeBytes;
+
+                byte[] rsrcInl;
+                rsrcInlineByIno.TryGetValue(ino, out rsrcInl);
+                ApfsXattrDstreamRef rsrcDs;
+                rsrcDstreamByIno.TryGetValue(ino, out rsrcDs);
+                List<ApfsExtentEntry> rsrcExts = null;
+                if (rsrcDs != null)
+                    extentsByPrivId.TryGetValue(rsrcDs.XattrObjId, out rsrcExts);
+
+                ApfsDecmpfsInfo capturedDec = decInfo;
+                byte[] capturedInl = rsrcInl;
+                ApfsXattrDstreamRef capturedDs = rsrcDs;
+                List<ApfsExtentEntry> capturedExts = rsrcExts;
+
+                node.DeferredDecoder = delegate(Func<bool> cancelCheck)
+                {
+                    if (cancelCheck != null && cancelCheck())
+                        throw new OperationCanceledException();
+                    return ForeignFsDecompressors.DecompressAppleDecmpfsPayload(
+                        capturedDec.CompressionType,
+                        capturedDec.UncompressedSize,
+                        capturedDec.InlinePayload,
+                        0,
+                        capturedDec.InlinePayload != null ? capturedDec.InlinePayload.Length : 0,
+                        delegate()
+                        {
+                            if (capturedInl != null) return capturedInl;
+                            if (capturedDs != null && capturedExts != null)
+                                return ReadApfsExtentsIntoMemory(disk, part, blockSize, capturedExts, (long)capturedDs.SizeBytes);
+                            return null;
+                        },
+                        isHfsPlusResourceFork: false);
+                };
+                return node;
+            }
+
+            ulong privId = (meta != null && meta.PrivateId != 0) ? meta.PrivateId : ino;
             List<ApfsExtentEntry> exts;
             if (!extentsByPrivId.TryGetValue(privId, out exts))
                 extentsByPrivId.TryGetValue(ino, out exts);
@@ -4241,18 +4307,10 @@ namespace WinParted.Core
                 }
             }
 
-            ulong decSize = 0;
-            decmpfsSizeByIno.TryGetValue(ino, out decSize);
-
             long fileSize = 0;
-            if (meta != null && meta.HasDstream)
-                fileSize = (long)meta.DstreamSize;
-            else if (meta != null && meta.UncompressedSize > 0)
-                fileSize = (long)meta.UncompressedSize;
-            else if (decSize > 0)
-                fileSize = (long)decSize;
-            else
-                fileSize = extSum;
+            if (meta != null && meta.HasDstream) fileSize = (long)meta.DstreamSize;
+            else if (meta != null && meta.UncompressedSize > 0) fileSize = (long)meta.UncompressedSize;
+            else fileSize = extSum;
 
             node.SizeBytes = fileSize;
             node.ContentLength = fileSize;
@@ -4260,10 +4318,7 @@ namespace WinParted.Core
             if (exts != null && exts.Count > 0 && fileSize > 0)
             {
                 var sorted = new List<ApfsExtentEntry>(exts);
-                sorted.Sort(delegate(ApfsExtentEntry a, ApfsExtentEntry b)
-                {
-                    return a.LogicalAddr.CompareTo(b.LogicalAddr);
-                });
+                sorted.Sort(delegate(ApfsExtentEntry a, ApfsExtentEntry b) { return a.LogicalAddr.CompareTo(b.LogicalAddr); });
 
                 var runs = new List<KeyValuePair<long, long>>();
                 long logicalCursor = 0;
@@ -4302,6 +4357,9 @@ namespace WinParted.Core
                     logicalCursor += avail;
                 }
 
+                if (logicalCursor < fileSize)
+                    runs.Add(new KeyValuePair<long, long>(-1L, fileSize - logicalCursor));
+
                 if (runs.Count > 0)
                 {
                     var coalesced = CoalesceExtents(runs);
@@ -4309,29 +4367,33 @@ namespace WinParted.Core
                     node.ContentOffset = coalesced[0].Key >= 0 ? coalesced[0].Key : 0;
                 }
             }
+            else if (fileSize == 0)
+            {
+                node.InlineContent = new byte[0];
+            }
 
             return node;
         }
 
         private static VirtualFsNode AssembleApfsVolumeTree(
-            PartitionEntry part, int blockSize,
+            DiskInfo disk, PartitionEntry part, int blockSize,
             Dictionary<ulong, ApfsInodeInfo> inodes,
             List<ApfsDirLink> dirLinks,
             Dictionary<ulong, List<ApfsExtentEntry>> extentsByPrivId,
             Dictionary<ulong, string> symlinksByIno,
-            Dictionary<ulong, byte[]> inlineByIno,
-            Dictionary<ulong, ulong> decmpfsSizeByIno)
+            Dictionary<ulong, ApfsDecmpfsInfo> decmpfsByIno,
+            Dictionary<ulong, byte[]> rsrcInlineByIno,
+            Dictionary<ulong, ApfsXattrDstreamRef> rsrcDstreamByIno)
         {
             var dirNodes = new Dictionary<ulong, VirtualFsNode>();
             var root = BuildApfsNodeFromInode(
-                part, blockSize, 2UL, "/", 4, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc),
-                inodes, extentsByPrivId, symlinksByIno, inlineByIno, decmpfsSizeByIno);
+                disk, part, blockSize, 2UL, "/", 4, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+                inodes, extentsByPrivId, symlinksByIno, decmpfsByIno, rsrcInlineByIno, rsrcDstreamByIno);
             root.Name = "/";
             root.FullPath = "/";
             root.IsDirectory = true;
             dirNodes[2UL] = root;
 
-            // Pre-create directory nodes from inodes (excluding private-dir 3 and snap-dir 4)
             foreach (var kv in inodes)
             {
                 if (kv.Key <= 4UL) continue;
@@ -4339,8 +4401,8 @@ namespace WinParted.Core
                 {
                     string dName = string.IsNullOrEmpty(kv.Value.Name) ? ("dir_" + kv.Key) : kv.Value.Name;
                     dirNodes[kv.Key] = BuildApfsNodeFromInode(
-                        part, blockSize, kv.Key, dName, 4, kv.Value.ModTime,
-                        inodes, extentsByPrivId, symlinksByIno, inlineByIno, decmpfsSizeByIno);
+                        disk, part, blockSize, kv.Key, dName, 4, kv.Value.ModTime,
+                        inodes, extentsByPrivId, symlinksByIno, decmpfsByIno, rsrcInlineByIno, rsrcDstreamByIno);
                 }
             }
 
@@ -4370,8 +4432,8 @@ namespace WinParted.Core
                 else
                 {
                     var childNode = BuildApfsNodeFromInode(
-                        part, blockSize, link.ChildId, link.Name, link.DtType, link.DateAdded,
-                        inodes, extentsByPrivId, symlinksByIno, inlineByIno, decmpfsSizeByIno);
+                        disk, part, blockSize, link.ChildId, link.Name, link.DtType, link.DateAdded,
+                        inodes, extentsByPrivId, symlinksByIno, decmpfsByIno, rsrcInlineByIno, rsrcDstreamByIno);
                     if (childNode.IsDirectory)
                     {
                         dirNodes[link.ChildId] = childNode;
@@ -4381,7 +4443,6 @@ namespace WinParted.Core
                 }
             }
 
-            // Fallback: attach any orphan inodes that carry ParentId and INO_EXT_TYPE_NAME
             foreach (var kv in inodes)
             {
                 if (kv.Key <= 4UL || kv.Value.ParentId == 1UL || kv.Value.ParentId == 3UL) continue;
@@ -4403,8 +4464,8 @@ namespace WinParted.Core
                 else
                 {
                     var orphanFile = BuildApfsNodeFromInode(
-                        part, blockSize, kv.Key, kv.Value.Name, 8, kv.Value.ModTime,
-                        inodes, extentsByPrivId, symlinksByIno, inlineByIno, decmpfsSizeByIno);
+                        disk, part, blockSize, kv.Key, kv.Value.Name, 8, kv.Value.ModTime,
+                        inodes, extentsByPrivId, symlinksByIno, decmpfsByIno, rsrcInlineByIno, rsrcDstreamByIno);
                     parentNode.Children.Add(orphanFile);
                 }
             }
@@ -4426,7 +4487,9 @@ namespace WinParted.Core
                 ContentOffset = src.ContentOffset,
                 ContentLength = src.ContentLength,
                 InlineContent = src.InlineContent,
-                ContentExtents = src.ContentExtents
+                ContentExtents = src.ContentExtents,
+                Segments = src.Segments,
+                DeferredDecoder = src.DeferredDecoder
             };
             for (int i = 0; i < src.Children.Count; i++)
                 copy.Children.Add(CloneApfsNodeShallowTree(src.Children[i]));
@@ -4458,7 +4521,7 @@ namespace WinParted.Core
         }
 
         private static void FinalizeMountedApfsTree(
-            MountedReadOnlyVolume vol, PartitionEntry part, int blockSize, ulong totalBlocks, List<ApfsParsedVolume> parsedVolumes)
+            MountedReadOnlyVolume vol, int blockSize, ulong totalBlocks, List<ApfsParsedVolume> parsedVolumes)
         {
             int primaryIdx = 0;
             int bestScore = -1;
@@ -4560,175 +4623,26 @@ namespace WinParted.Core
             vol.RootNode = root;
         }
 
-        /// <summary>
-        /// Summarizes F2FS, ZFS, SquashFS, UDF, ReFS, APFS, Classic HFS, Linux Swap, and LVM2 superblocks
-        /// and loads any embedded <c>WPROFS01</c> catalog (falling back to a read-only superblock metadata view).
-        /// </summary>
-        private static void ParseCatalogOrMetadataVolume(DiskInfo disk, PartitionEntry part, MountedReadOnlyVolume vol)
+        // =========================================================================
+        // Common Formatting & Endianness Helpers
+        // =========================================================================
+
+        private static void SortAndAssignPaths(VirtualFsNode dir, string parentPath, int depth = 0)
         {
-            int headerReadLen = (int)Math.Min(131072L, part.PartitionLength);
-            byte[] header = RawDiskEngine.ReadBytes(disk, part.StartingOffset, headerReadLen);
-
-            if (part.FileSystem == FileSystemType.Btrfs)
-                vol.SuperblockSummary = "Btrfs Superblock (_BHRfS_M @ +64 KiB) | Read-Only";
-            else if (part.FileSystem == FileSystemType.XFS)
-                vol.SuperblockSummary = "XFS Superblock (XFSB @ +0 B) | AG BlockSize=" + (header.Length >= 8 ? BitConverter.ToUInt32(header, 4) : 4096) + " B";
-            else if (part.FileSystem == FileSystemType.F2FS)
-                vol.SuperblockSummary = "F2FS Flash-Friendly Superblock (0xF2F52010 @ +1024 B) | BlockSize=4096 B | Read-Only";
-            else if (part.FileSystem == FileSystemType.ZFS)
-                vol.SuperblockSummary = "OpenZFS Storage Pool Vdev (Uberblock 0x00BAB10C) | Read-Only";
-            else if (part.FileSystem == FileSystemType.SquashFS)
-                vol.SuperblockSummary = "SquashFS 4.0 Read-Only Compressed RootFS (hsqs) | BlockSize=128 KiB | Read-Only";
-            else if (part.FileSystem == FileSystemType.ISO9660)
-                vol.SuperblockSummary = "ISO9660 (ECMA-119 CD001) Optical/Live Volume | LogicalBlock=2048 B | Read-Only";
-            else if (part.FileSystem == FileSystemType.UDF)
-                vol.SuperblockSummary = "UDF (ECMA-167 BEA01/NSR03) Universal Volume | Read-Only";
-            else if (part.FileSystem == FileSystemType.ReFS)
-                vol.SuperblockSummary = "Resilient File System (ReFS) Volume Header | Read-Only";
-            else if (part.FileSystem == FileSystemType.APFS)
-                vol.SuperblockSummary = "Apple APFS Container Superblock (NXSB/APSB) | Read-Only";
-            else if (part.FileSystem == FileSystemType.HFSPlus)
-                vol.SuperblockSummary = "Apple HFS+ / HFSX Volume Header (@ +1024 B) | Read-Only";
-            else if (part.FileSystem == FileSystemType.HFS)
-                vol.SuperblockSummary = "Macintosh Classic HFS Master Directory Block (BD) | Read-Only";
-            else
-                vol.SuperblockSummary = FileSystemColors.GetDisplayName(part.FileSystem) + " Volume | Read-Only Metadata";
-
-            // Parse structured on-disk WPROFS01 catalog at offset 0x3000 if present
-            if (header.Length >= 0x3010 && MatchesAscii(header, 0x3000, "WPROFS01"))
+            if (depth > 48) return;
+            dir.Children.Sort(delegate(VirtualFsNode a, VirtualFsNode b)
             {
-                var tree = ParseRoCatalogTree(header, 0x3000, part.StartingOffset);
-                if (tree != null)
-                {
-                    vol.RootNode = tree;
-                    return;
-                }
-            }
-
-            vol.RootNode = BuildSuperblockOnlyTree(part, vol, header);
-        }
-
-        /// <summary>
-        /// Parses a WinParted Read-Only Catalog (<c>WPROFS01</c>) serialized by test/image formatting.
-        /// </summary>
-        private static VirtualFsNode ParseRoCatalogTree(byte[] buf, int catOffset, long partStartOffset)
-        {
-            uint count = BitConverter.ToUInt32(buf, catOffset + 8);
-            int cur = catOffset + 12;
-            int limit = Math.Min(buf.Length, catOffset + 4096);
-
-            var byId = new Dictionary<uint, VirtualFsNode>();
-            var parentLinks = new List<KeyValuePair<uint, VirtualFsNode>>();
-            VirtualFsNode root = null;
-
-            for (uint i = 0; i < count && cur + 29 <= limit; i++)
-            {
-                uint id = BitConverter.ToUInt32(buf, cur); cur += 4;
-                uint parentId = BitConverter.ToUInt32(buf, cur); cur += 4;
-                bool isDir = buf[cur++] != 0;
-                ulong relOffset = BitConverter.ToUInt64(buf, cur); cur += 8;
-                uint dataLen = BitConverter.ToUInt32(buf, cur); cur += 4;
-                uint mode = BitConverter.ToUInt32(buf, cur); cur += 4;
-
-                if (cur + 2 > limit) break;
-                ushort nameLen = BitConverter.ToUInt16(buf, cur); cur += 2;
-                if (cur + nameLen + 2 > limit) break;
-                string name = Encoding.UTF8.GetString(buf, cur, nameLen); cur += nameLen;
-
-                ushort pathLen = BitConverter.ToUInt16(buf, cur); cur += 2;
-                if (cur + pathLen > limit) break;
-                string fullPath = Encoding.UTF8.GetString(buf, cur, pathLen); cur += pathLen;
-
-                var node = new VirtualFsNode
-                {
-                    Name = name,
-                    FullPath = fullPath,
-                    IsDirectory = isDir,
-                    SizeBytes = isDir ? 0 : (long)dataLen,
-                    InodeOrObjectId = id,
-                    PermissionsString = FormatUnixMode((ushort)(mode & 0xFFFF)),
-                    ContentOffset = isDir ? 0 : (partStartOffset + (long)relOffset),
-                    ContentLength = isDir ? 0 : (long)dataLen
-                };
-
-                byId[id] = node;
-                if (parentId == 0 || fullPath == "/")
-                    root = node;
-                else
-                    parentLinks.Add(new KeyValuePair<uint, VirtualFsNode>(parentId, node));
-            }
-
-            foreach (var link in parentLinks)
-            {
-                VirtualFsNode parent;
-                if (byId.TryGetValue(link.Key, out parent))
-                    parent.Children.Add(link.Value);
-            }
-
-            return root;
-        }
-
-        /// <summary>
-        /// Builds a synthetic single-directory tree exposing raw superblock/header info when a filesystem
-        /// lacks a native on-disk directory tree (e.g., Swap, LVM2, or minimal metadata volumes).
-        /// </summary>
-        private static VirtualFsNode BuildSuperblockOnlyTree(PartitionEntry part, MountedReadOnlyVolume vol, byte[] headerBytes)
-        {
-            var root = new VirtualFsNode
-            {
-                Name = "/",
-                FullPath = "/",
-                IsDirectory = true,
-                InodeOrObjectId = 1,
-                PermissionsString = "r-xr-xr-x"
-            };
-
-            string infoText = string.Format(
-                "WinParted Read-Only Filesystem Metadata Inspector\n" +
-                "Mount Point  : {0}\n" +
-                "File System  : {1}\n" +
-                "Volume Label : {2}\n" +
-                "Volume UUID  : {3}\n" +
-                "Partition    : {4} ({5})\n" +
-                "LBA Range    : {6:N0}..{7:N0}\n" +
-                "Summary      : {8}\n\n" +
-                "Note: Partition contains no user catalog directory tree at this header offset; raw superblock inspection is active in Read-Only mode.\n",
-                vol.MountPath,
-                FileSystemColors.GetDisplayName(part.FileSystem),
-                string.IsNullOrEmpty(part.Label) ? "(none)" : part.Label,
-                string.IsNullOrEmpty(part.UUID) ? "(none)" : part.UUID,
-                part.ShortDeviceName,
-                ByteFormatter.FormatBytes(part.PartitionLength),
-                part.StartLba,
-                part.EndLba,
-                vol.SuperblockSummary);
-
-            byte[] infoBytes = Encoding.UTF8.GetBytes(infoText);
-            root.Children.Add(new VirtualFsNode
-            {
-                Name = "VOLUME_INFO.txt",
-                FullPath = "/VOLUME_INFO.txt",
-                IsDirectory = false,
-                SizeBytes = infoBytes.Length,
-                InodeOrObjectId = 2,
-                PermissionsString = "r--r--r--",
-                InlineContent = infoBytes
+                if (a.IsDirectory != b.IsDirectory)
+                    return a.IsDirectory ? -1 : 1;
+                return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
             });
 
-            int sbLen = Math.Min(4096, headerBytes.Length);
-            root.Children.Add(new VirtualFsNode
+            foreach (var child in dir.Children)
             {
-                Name = ".superblock.bin",
-                FullPath = "/.superblock.bin",
-                IsDirectory = false,
-                SizeBytes = sbLen,
-                InodeOrObjectId = 3,
-                PermissionsString = "r--------",
-                ContentOffset = part.StartingOffset,
-                ContentLength = sbLen
-            });
-
-            return root;
+                child.FullPath = (parentPath == "/") ? ("/" + child.Name) : (parentPath + "/" + child.Name);
+                if (child.IsDirectory)
+                    SortAndAssignPaths(child, child.FullPath, depth + 1);
+            }
         }
 
         private static bool MatchesAscii(byte[] data, int offset, string text)

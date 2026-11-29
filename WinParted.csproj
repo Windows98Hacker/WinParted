@@ -34,11 +34,22 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="src\Models\DiskModels.cs" />
+    <Compile Include="src\Interop\VdsDiskInterop.cs" />
     <Compile Include="src\Interop\Win32DiskInterop.cs" />
+    <Compile Include="src\Core\Compression\ForeignFsDecompressors.cs" />
+    <Compile Include="src\Core\VhdContainerHelper.cs" />
+    <Compile Include="src\Core\MbrEbrCodec.cs" />
+    <Compile Include="src\Core\WalMoveJournal.cs" />
+    <Compile Include="src\Core\ExFatResizer.cs" />
+    <Compile Include="src\Core\FatResizer.cs" />
     <Compile Include="src\Core\RawDiskEngine.cs" />
+    <Compile Include="src\Core\ReadOnlyFileSystemMountEngine.cs" />
     <Compile Include="src\Core\OperationQueueManager.cs" />
     <Compile Include="src\Core\StressTestRunner.cs" />
+    <Compile Include="src\UI\ThemeManager.cs" />
     <Compile Include="src\UI\PartitionRibbonControl.cs" />
+    <Compile Include="src\UI\IntegratedFileSystemExplorerControl.cs" />
+    <Compile Include="src\UI\Dialogs\FileSystemBrowserDialog.cs" />
     <Compile Include="src\UI\Dialogs\PartitionDialogs.cs" />
     <Compile Include="src\UI\MainForm.cs" />
     <Compile Include="src\Program.cs" />

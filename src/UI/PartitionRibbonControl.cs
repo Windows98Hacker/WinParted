@@ -319,13 +319,15 @@ namespace WinParted.UI
                     if (usedFrac > 0.005)
                     {
                         float usedW = (float)(rect.Width * usedFrac);
-                        Region prevClip = g.Clip;
-                        g.SetClip(path);
-                        using (var usedBr = new SolidBrush(usedColor))
-                            g.FillRectangle(usedBr, rect.X, rect.Y, usedW, rect.Height);
-                        using (var goldUsedBr = new SolidBrush(Color.FromArgb(190, ThemeManager.AccentGold)))
-                            g.FillRectangle(goldUsedBr, rect.X, rect.Bottom - ThemeManager.F5, usedW, ThemeManager.F5);
-                        g.Clip = prevClip;
+                        using (Region prevClip = g.Clip)
+                        {
+                            g.SetClip(path);
+                            using (var usedBr = new SolidBrush(usedColor))
+                                g.FillRectangle(usedBr, rect.X, rect.Y, usedW, rect.Height);
+                            using (var goldUsedBr = new SolidBrush(Color.FromArgb(190, ThemeManager.AccentGold)))
+                                g.FillRectangle(goldUsedBr, rect.X, rect.Bottom - ThemeManager.F5, usedW, ThemeManager.F5);
+                            g.Clip = prevClip;
+                        }
                     }
 
                     // Subtle top-to-bottom luxury sheen
@@ -525,6 +527,15 @@ namespace WinParted.UI
                 if (PartitionDoubleClicked != null)
                     PartitionDoubleClicked(this, hit);
             }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _toolTip.Dispose();
+            }
+            base.Dispose(disposing);
         }
     }
 }

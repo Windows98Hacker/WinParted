@@ -15,12 +15,13 @@ namespace WinParted.UI
 {
     /// <summary>
     /// Primary WinParted desktop window: hosts the drive selector, graphical <see cref="PartitionRibbonControl"/>,
-    /// partition detail grid, queued operation list, and collapsible M3 Integrated File Explorer.
+    /// partition detail grid, queued operation list, WAL startup crash-recovery prompt, and VHD loopback controls.
     /// </summary>
     public class MainForm : Form
     {
         private readonly OperationQueueManager _queueManager = new OperationQueueManager();
         private readonly List<DiskInfo> _mountedVirtualDisks = new List<DiskInfo>();
+        private readonly List<string> _attachedLoopbackPaths = new List<string>();
         private readonly Dictionary<int, long> _selectedOffsetByDisk = new Dictionary<int, long>();
         private DiskInfo _currentPreviewDisk;
         private PartitionEntry _clipboardPartition;
@@ -30,6 +31,7 @@ namespace WinParted.UI
         private bool _suppressUiEvents;
         private bool _isSyncingToolbarLayout;
         private bool _toolbarLayoutQueued;
+        private volatile bool _isApplyingModal;
 
         private Panel _toolbarBar;
         private ToolStrip _mainToolStrip;
@@ -49,12 +51,14 @@ namespace WinParted.UI
         private ListView _lvOperations;
         private Label _lblStatus;
         private ContextMenuStrip _partContextMenu;
+        private ToolStripMenuItem _mPartFormatTo;
+        private ToolStripMenuItem _ctxFormatTo;
 
         private Button _btnOpsApplyQuick;
         private Button _btnOpsUndoQuick;
         private Button _btnOpsClearQuick;
 
-        private ToolStripButton _tbNew, _tbDelete, _tbResize, _tbCopy, _tbPaste, _tbFlags, _tbWipe, _tbMountRo, _tbBrowseFs, _tbUndo, _tbApply;
+        private ToolStripButton _tbNew, _tbDelete, _tbResize, _tbCopy, _tbPaste, _tbFlags, _tbCheck, _tbWipe, _tbMountRo, _tbBrowseFs, _tbUndo, _tbApply;
         private ToolStripSplitButton _tbFormat;
 
         public MainForm()
@@ -77,57 +81,54 @@ namespace WinParted.UI
             if (control == null) return;
             try
             {
-                var dbProp = typeof(Control).GetProperty(
-                    "DoubleBuffered",
-                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                var dbProp = typeof(Control).GetProperty("DoubleBuffered", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
                 if (dbProp != null) dbProp.SetValue(control, true, null);
-
-                var rrProp = typeof(Control).GetProperty(
-                    "ResizeRedraw",
-                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                var rrProp = typeof(Control).GetProperty("ResizeRedraw", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
                 if (rrProp != null) rrProp.SetValue(control, true, null);
             }
             catch { }
-            control.Resize += (s, e) => { if (!control.IsDisposed) control.Invalidate(true); };
-            control.SizeChanged += (s, e) => { if (!control.IsDisposed) control.Invalidate(true); };
+            control.Resize += delegate { if (!control.IsDisposed) control.Invalidate(true); };
+            control.SizeChanged += delegate { if (!control.IsDisposed) control.Invalidate(true); };
         }
 
         private void BuildUi()
         {
-            // 1. GParted-Style MenuStrip
             var menu = new MenuStrip();
 
             var mApp = new ToolStripMenuItem("GParted");
-            mApp.DropDownItems.Add("Refresh Devices (F5)", null, (s, e) => RefreshAllDisks());
-            mApp.DropDownItems.Add("Create / Reset Demo Virtual Disk (.img)", null, (s, e) => CreateAndMountDemoDisk());
-            mApp.DropDownItems.Add("Open Virtual Disk Image (.img / .vhd)...", null, (s, e) => OpenVirtualDiskDialog());
-            mApp.DropDownItems.Add("New Blank Virtual Disk...", null, (s, e) => CreateBlankVirtualDiskDialog());
+            mApp.DropDownItems.Add("Refresh Devices (F5)", null, delegate { RefreshAllDisks(); });
+            mApp.DropDownItems.Add("Create / Reset Demo Virtual Disk (.img)", null, delegate { CreateAndMountDemoDisk(); });
+            mApp.DropDownItems.Add("Open Virtual Disk Image (.img / Fixed .vhd)...", null, delegate { OpenVirtualDiskDialog(); });
+            mApp.DropDownItems.Add("New Blank Virtual Disk (.img / Fixed .vhd)...", null, delegate { CreateBlankVirtualDiskDialog(); });
             mApp.DropDownItems.Add(new ToolStripSeparator());
-            mApp.DropDownItems.Add("Exit", null, (s, e) => Close());
+            mApp.DropDownItems.Add("Attach Virtual Disk Loopback (.vhd / .vhdx) [Admin]...", null, delegate { AttachLoopbackVhdInteractive(); });
+            mApp.DropDownItems.Add("Detach Virtual Disk Loopback [Admin]...", null, delegate { DetachLoopbackVhdInteractive(); });
+            mApp.DropDownItems.Add(new ToolStripSeparator());
+            mApp.DropDownItems.Add("Exit", null, delegate { Close(); });
 
             var mEdit = new ToolStripMenuItem("Edit");
-            mEdit.DropDownItems.Add("Undo Last Operation", null, (s, e) => UndoOperation());
-            mEdit.DropDownItems.Add("Clear All Operations", null, (s, e) => ClearOperations());
+            mEdit.DropDownItems.Add("Undo Last Operation", null, delegate { UndoOperation(); });
+            mEdit.DropDownItems.Add("Clear All Operations", null, delegate { ClearOperations(); });
             mEdit.DropDownItems.Add(new ToolStripSeparator());
-            mEdit.DropDownItems.Add("Apply All Operations", null, (s, e) => ApplyOperations());
+            mEdit.DropDownItems.Add("Apply All Operations", null, delegate { ApplyOperations(); });
 
             var mView = new ToolStripMenuItem("View");
             var miDeviceInfo = new ToolStripMenuItem("Device Information") { Checked = true, CheckOnClick = true };
-            miDeviceInfo.CheckedChanged += (s, e) =>
+            miDeviceInfo.CheckedChanged += delegate
             {
                 _deviceInfoPanel.Visible = miDeviceInfo.Checked;
                 if (_deviceSplitter != null) _deviceSplitter.Visible = miDeviceInfo.Checked;
             };
             var miPendingOps = new ToolStripMenuItem("Pending Operations") { Checked = true, CheckOnClick = true };
-            miPendingOps.CheckedChanged += (s, e) =>
+            miPendingOps.CheckedChanged += delegate
             {
                 if (_mainSplit != null)
                     _mainSplit.Panel2Collapsed = !miPendingOps.Checked;
             };
             var miSmartScale = new ToolStripMenuItem("Smart Partition Scale") { Checked = true, CheckOnClick = true };
-            miSmartScale.CheckedChanged += (s, e) => { if (_ribbon != null) _ribbon.SmartScale = miSmartScale.Checked; };
+            miSmartScale.CheckedChanged += delegate { if (_ribbon != null) _ribbon.SmartScale = miSmartScale.Checked; };
             _miDarkMode = new ToolStripMenuItem("Dark Mode (Easy on Eyes)") { Checked = ThemeManager.IsDarkMode, CheckOnClick = true };
-            _miDarkMode.CheckedChanged += (s, e) =>
+            _miDarkMode.CheckedChanged += delegate
             {
                 if (_miDarkMode.Checked != ThemeManager.IsDarkMode)
                     ThemeManager.ToggleTheme();
@@ -139,52 +140,63 @@ namespace WinParted.UI
             mView.DropDownItems.Add(_miDarkMode);
 
             var mDevice = new ToolStripMenuItem("Device");
-            mDevice.DropDownItems.Add("Create Partition Table (GPT)...", null, (s, e) => QueueCreatePartitionTable(PartitionTableStyle.GPT));
-            mDevice.DropDownItems.Add("Create Partition Table (MBR)...", null, (s, e) => QueueCreatePartitionTable(PartitionTableStyle.MBR));
+            mDevice.DropDownItems.Add("Create Partition Table (GPT)...", null, delegate { QueueCreatePartitionTable(PartitionTableStyle.GPT); });
+            mDevice.DropDownItems.Add("Create Partition Table (MBR)...", null, delegate { QueueCreatePartitionTable(PartitionTableStyle.MBR); });
             mDevice.DropDownItems.Add(new ToolStripSeparator());
-            mDevice.DropDownItems.Add("Backup Partition Table (.gptbak)...", null, (s, e) => BackupPartitionTable());
-            mDevice.DropDownItems.Add("Restore Partition Table (.gptbak)...", null, (s, e) => RestorePartitionTable());
+            mDevice.DropDownItems.Add("Attach Virtual Disk Loopback (.vhd / .vhdx) [Admin]...", null, delegate { AttachLoopbackVhdInteractive(); });
+            mDevice.DropDownItems.Add("Detach Virtual Disk Loopback [Admin]...", null, delegate { DetachLoopbackVhdInteractive(); });
+            mDevice.DropDownItems.Add(new ToolStripSeparator());
+            mDevice.DropDownItems.Add("Backup Partition Table (.gptbak)...", null, delegate { BackupPartitionTable(); });
+            mDevice.DropDownItems.Add("Restore Partition Table (.gptbak)...", null, delegate { RestorePartitionTable(); });
 
             var mPart = new ToolStripMenuItem("Partition");
-            mPart.DropDownItems.Add("New...", null, (s, e) => QueueNewPartition());
-            mPart.DropDownItems.Add("Delete", null, (s, e) => QueueDeletePartition());
-            mPart.DropDownItems.Add("Resize / Move...", null, (s, e) => QueueResizeMovePartition());
+            mPart.DropDownItems.Add("New...", null, delegate { QueueNewPartition(); });
+            mPart.DropDownItems.Add("Delete", null, delegate { QueueDeletePartition(); });
+            mPart.DropDownItems.Add("Resize / Move...", null, delegate { QueueResizeMovePartition(); });
             mPart.DropDownItems.Add(new ToolStripSeparator());
-            mPart.DropDownItems.Add("Copy", null, (s, e) => CopySelectedPartition());
-            mPart.DropDownItems.Add("Paste", null, (s, e) => PastePartitionToUnallocated());
+            mPart.DropDownItems.Add("Copy", null, delegate { CopySelectedPartition(); });
+            mPart.DropDownItems.Add("Paste", null, delegate { PastePartitionToUnallocated(); });
             mPart.DropDownItems.Add(new ToolStripSeparator());
-            var mPartFormatTo = new ToolStripMenuItem("Format to");
-            mPartFormatTo.DropDownItems.AddRange(BuildFormatToMenuItems());
-            mPart.DropDownItems.Add(mPartFormatTo);
-            mPart.DropDownItems.Add("Label / Name...", null, (s, e) => QueueLabelPartition());
-            mPart.DropDownItems.Add("Manage Flags...", null, (s, e) => QueueManageFlags());
-            mPart.DropDownItems.Add("Secure Wipe...", null, (s, e) => QueueWipePartition());
+            _mPartFormatTo = new ToolStripMenuItem("Format to");
+            _mPartFormatTo.DropDownItems.AddRange(BuildFormatToMenuItems());
+            mPart.DropDownItems.Add(_mPartFormatTo);
+            mPart.DropDownItems.Add("Check / Verify Filesystem...", null, delegate { QueueCheckPartition(); });
+            mPart.DropDownItems.Add("Label / Name...", null, delegate { QueueLabelPartition(); });
+            mPart.DropDownItems.Add("Manage Flags...", null, delegate { QueueManageFlags(); });
+            mPart.DropDownItems.Add("Secure Wipe...", null, delegate { QueueWipePartition(); });
             mPart.DropDownItems.Add(new ToolStripSeparator());
-            mPart.DropDownItems.Add("Mount / Unmount Read-Only", null, (s, e) => ToggleReadOnlyMount());
-            mPart.DropDownItems.Add("Browse Filesystem (File Explorer)...", null, (s, e) => BrowseNonMicrosoftFileSystem());
+            mPart.DropDownItems.Add("Mount / Unmount Read-Only", null, delegate { ToggleReadOnlyMount(); });
+            mPart.DropDownItems.Add("Browse Filesystem (Read-Only Explorer)...", null, delegate { BrowseNonMicrosoftFileSystem(); });
             mPart.DropDownItems.Add(new ToolStripSeparator());
-            mPart.DropDownItems.Add("Information / Hex Sector Inspector...", null, (s, e) => OpenHexInspectorAtSelected());
+            mPart.DropDownItems.Add("Information / Hex Sector Inspector...", null, delegate { OpenHexInspectorAtSelected(); });
 
             var mTools = new ToolStripMenuItem("Tools");
-            mTools.DropDownItems.Add("Hex & Sector Inspector...", null, (s, e) => OpenHexInspector());
-            mTools.DropDownItems.Add("4K / 1MiB Alignment & Health Audit...", null, (s, e) => OpenAlignmentAudit());
-            mTools.DropDownItems.Add("Export Pending Operations as DiskPart Script...", null, (s, e) => ExportDiskPartScript());
+            mTools.DropDownItems.Add("Hex & Sector Inspector...", null, delegate { OpenHexInspector(); });
+            mTools.DropDownItems.Add("4K / 1MiB Alignment & Health Audit...", null, delegate { OpenAlignmentAudit(); });
+            mTools.DropDownItems.Add("Scan Incomplete WAL Move Journals...", null, delegate { CheckIncompleteWalJournalsInteractive(true); });
+            mTools.DropDownItems.Add("Export Pending Operations as DiskPart Script...", null, delegate { ExportDiskPartScript(); });
             mTools.DropDownItems.Add(new ToolStripSeparator());
-            mTools.DropDownItems.Add("Run Stress & Data-Safety Test Suite...", null, (s, e) => RunStressTestsDialog());
+            mTools.DropDownItems.Add("Run Stress & Data-Safety Test Suite...", null, delegate { RunStressTestsDialog(); });
 
             var mHelp = new ToolStripMenuItem("Help");
-            mHelp.DropDownItems.Add("About WinParted", null, (s, e) =>
+            mHelp.DropDownItems.Add("About WinParted", null, delegate
+            {
                 MessageBox.Show(
-                    "WinParted — GParted-Style Partition Manager for 32-bit & 64-bit Windows\n\n" +
+                    "WinParted — Hardened GParted-Class Partition Manager for Windows\n\n" +
                     "Runtime: " + Win32DiskInterop.GetArchitectureBadge() + "\n" +
                     "Pointer Width: " + (IntPtr.Size * 8) + "-bit\n\n" +
-                    "Supports MBR & GPT partition tables, multi-OS filesystem inspection (NTFS, FAT16/FAT32, exFAT, ReFS, ext2/3/4, Btrfs, XFS, F2FS, ZFS, SquashFS, ISO9660, UDF, Linux Swap, LVM2, BitLocker, APFS, HFS+/HFS), 4K/1MiB alignment auditing, sector hex inspection, and a non-destructive Pending Operations Queue.",
-                    "About WinParted", MessageBoxButtons.OK, MessageBoxIcon.Information));
+                    "Engine Capabilities:\n" +
+                    "• 512n / 512e / 4Kn GPT (two-phase barrier commit) & MBR + Full EBR Chain\n" +
+                    "• Crash-Safe Preallocated 32 MiB Write-Ahead Log (WAL) Sector Mover\n" +
+                    "• Online VDS NTFS/ReFS Shrink/Extend + Offline FAT16/FAT32 & exFAT Cluster-Evacuating Resizers\n" +
+                    "• Spec-Compliant Formatters: NTFS/ReFS (fmifs), exFAT, FAT16, FAT32, Ext2/3/4 (CRC32C metadata_csum), Swap\n" +
+                    "• Read-Only Explorer with Native Zstd, LZFSE, LZVN, LZO1X, and Zlib Decompression",
+                    "About WinParted", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            });
 
             menu.Items.AddRange(new ToolStripItem[] { mApp, mEdit, mView, mDevice, mPart, mTools, mHelp });
             MainMenuStrip = menu;
 
-            // 2. Unified Toolbar + Right-Aligned Drive Selector
             _toolbarBar = new Panel
             {
                 Dock = DockStyle.Top,
@@ -208,45 +220,23 @@ namespace WinParted.UI
             };
             var ts = _mainToolStrip;
             var toolbarBar = _toolbarBar;
-            _tbNew = new ToolStripButton("New", DrawGPartedToolbarIcon("new"), (s, e) => QueueNewPartition())
-            {
-                DisplayStyle = ToolStripItemDisplayStyle.ImageAndText,
-                ToolTipText = "Create a new partition in the selected unallocated space"
-            };
-            _tbDelete = new ToolStripButton("Delete", DrawGPartedToolbarIcon("delete"), (s, e) => QueueDeletePartition())
-            {
-                DisplayStyle = ToolStripItemDisplayStyle.ImageAndText,
-                ToolTipText = "Delete the selected partition"
-            };
-            _tbResize = new ToolStripButton("Resize/Move", DrawGPartedToolbarIcon("resize"), (s, e) => QueueResizeMovePartition())
-            {
-                DisplayStyle = ToolStripItemDisplayStyle.ImageAndText,
-                ToolTipText = "Resize or move the selected partition"
-            };
-            _tbCopy = new ToolStripButton("Copy", DrawGPartedToolbarIcon("copy"), (s, e) => CopySelectedPartition())
-            {
-                DisplayStyle = ToolStripItemDisplayStyle.ImageAndText,
-                ToolTipText = "Copy the selected partition to the clipboard"
-            };
-            _tbPaste = new ToolStripButton("Paste", DrawGPartedToolbarIcon("paste"), (s, e) => PastePartitionToUnallocated())
-            {
-                DisplayStyle = ToolStripItemDisplayStyle.ImageAndText,
-                ToolTipText = "Paste copied partition into unallocated space"
-            };
-            _tbFormat = new ToolStripSplitButton("Format to", DrawGPartedToolbarIcon("format"))
-            {
-                DisplayStyle = ToolStripItemDisplayStyle.ImageAndText,
-                ToolTipText = "Format the selected partition to a chosen filesystem"
-            };
-            _tbFormat.ButtonClick += (s, e) => QueueFormatPartition();
+
+            _tbNew = new ToolStripButton("New", DrawGPartedToolbarIcon("new"), delegate { QueueNewPartition(); }) { DisplayStyle = ToolStripItemDisplayStyle.ImageAndText, ToolTipText = "Create a new partition in selected unallocated space" };
+            _tbDelete = new ToolStripButton("Delete", DrawGPartedToolbarIcon("delete"), delegate { QueueDeletePartition(); }) { DisplayStyle = ToolStripItemDisplayStyle.ImageAndText, ToolTipText = "Delete the selected partition" };
+            _tbResize = new ToolStripButton("Resize/Move", DrawGPartedToolbarIcon("resize"), delegate { QueueResizeMovePartition(); }) { DisplayStyle = ToolStripItemDisplayStyle.ImageAndText, ToolTipText = "Resize or move the selected partition" };
+            _tbCopy = new ToolStripButton("Copy", DrawGPartedToolbarIcon("copy"), delegate { CopySelectedPartition(); }) { DisplayStyle = ToolStripItemDisplayStyle.ImageAndText, ToolTipText = "Copy selected partition to clipboard" };
+            _tbPaste = new ToolStripButton("Paste", DrawGPartedToolbarIcon("paste"), delegate { PastePartitionToUnallocated(); }) { DisplayStyle = ToolStripItemDisplayStyle.ImageAndText, ToolTipText = "Paste copied partition into unallocated space" };
+            _tbFormat = new ToolStripSplitButton("Format to", DrawGPartedToolbarIcon("format")) { DisplayStyle = ToolStripItemDisplayStyle.ImageAndText, ToolTipText = "Format selected partition to a supported filesystem" };
+            _tbFormat.ButtonClick += delegate { QueueFormatPartition(); };
             _tbFormat.DropDownItems.AddRange(BuildFormatToMenuItems());
 
-            _tbUndo = new ToolStripButton("Undo", DrawGPartedToolbarIcon("undo"), (s, e) => UndoOperation())
-            {
-                DisplayStyle = ToolStripItemDisplayStyle.ImageAndText,
-                ToolTipText = "Undo Last Operation"
-            };
-            _tbApply = new ToolStripButton("Apply", DrawGPartedToolbarIcon("apply"), (s, e) => ApplyOperations())
+            _tbCheck = new ToolStripButton("Check", null, delegate { QueueCheckPartition(); }) { ToolTipText = "Verify filesystem integrity / run chkdsk" };
+            _tbFlags = new ToolStripButton("Flags", null, delegate { QueueManageFlags(); }) { ToolTipText = "Manage partition flags and GPT/MBR type IDs" };
+            _tbWipe = new ToolStripButton("Wipe", null, delegate { QueueWipePartition(); }) { ToolTipText = "Securely wipe the selected partition" };
+            _tbMountRo = new ToolStripButton("Mount RO", null, delegate { ToggleReadOnlyMount(); }) { ToolTipText = "Mount/unmount foreign filesystem strictly read-only" };
+            _tbBrowseFs = new ToolStripButton("Explore", DrawGPartedToolbarIcon("explore"), delegate { BrowseNonMicrosoftFileSystem(); }) { DisplayStyle = ToolStripItemDisplayStyle.ImageAndText, ToolTipText = "Open Read-Only Explorer (Ext2/3/4, Btrfs, XFS, APFS, HFS+, Classic HFS, ISO9660)" };
+            _tbUndo = new ToolStripButton("Undo", DrawGPartedToolbarIcon("undo"), delegate { UndoOperation(); }) { DisplayStyle = ToolStripItemDisplayStyle.ImageAndText, ToolTipText = "Undo Last Operation" };
+            _tbApply = new ToolStripButton("Apply", DrawGPartedToolbarIcon("apply"), delegate { ApplyOperations(); })
             {
                 DisplayStyle = ToolStripItemDisplayStyle.ImageAndText,
                 Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
@@ -254,34 +244,13 @@ namespace WinParted.UI
                 Tag = "ApplyHighlight",
                 ToolTipText = "Apply All Operations"
             };
-            _tbFlags = new ToolStripButton("Flags", null, (s, e) => QueueManageFlags())
-            {
-                ToolTipText = "Manage partition flags and GPT/MBR type IDs"
-            };
-            _tbWipe = new ToolStripButton("Wipe", null, (s, e) => QueueWipePartition())
-            {
-                ToolTipText = "Securely wipe the selected partition"
-            };
-            _tbMountRo = new ToolStripButton("Mount RO", null, (s, e) => ToggleReadOnlyMount())
-            {
-                ToolTipText = "Mount/unmount unsupported filesystem in read-only mode"
-            };
-            _tbBrowseFs = new ToolStripButton("Explore", DrawGPartedToolbarIcon("explore"), (s, e) => BrowseNonMicrosoftFileSystem())
-            {
-                DisplayStyle = ToolStripItemDisplayStyle.ImageAndText,
-                ToolTipText = "Open File Explorer for unsupported filesystem partitions (ext, Btrfs, XFS, APFS, HFS+, ISO9660, etc.)"
-            };
-            var tbRefresh = new ToolStripButton("Refresh", DrawGPartedToolbarIcon("refresh"), (s, e) => RefreshAllDisks())
-            {
-                DisplayStyle = ToolStripItemDisplayStyle.ImageAndText,
-                ToolTipText = "Rescan all physical and virtual drives"
-            };
+            var tbRefresh = new ToolStripButton("Refresh", DrawGPartedToolbarIcon("refresh"), delegate { RefreshAllDisks(); }) { DisplayStyle = ToolStripItemDisplayStyle.ImageAndText, ToolTipText = "Rescan all physical and virtual drives" };
 
             ts.Items.AddRange(new ToolStripItem[]
             {
                 _tbNew, _tbDelete, new ToolStripSeparator(),
                 _tbResize, _tbCopy, _tbPaste, new ToolStripSeparator(),
-                _tbFormat, _tbFlags, _tbWipe, new ToolStripSeparator(),
+                _tbFormat, _tbCheck, _tbFlags, _tbWipe, new ToolStripSeparator(),
                 _tbMountRo, _tbBrowseFs, new ToolStripSeparator(),
                 _tbUndo, _tbApply, new ToolStripSeparator(), tbRefresh
             });
@@ -299,11 +268,10 @@ namespace WinParted.UI
                 Padding = new Padding(ThemeManager.F8, ThemeManager.F3, ThemeManager.F5, ThemeManager.F3),
                 Tag = "ElevatedPanel"
             };
-            var driveRightPanel = _driveRightPanel;
-            EnableDoubleBuffering(driveRightPanel);
+            EnableDoubleBuffering(_driveRightPanel);
 
-            ts.LayoutCompleted += (s, e) => QueueSyncToolbarLayout();
-            toolbarBar.Resize += (s, e) => SyncToolbarLayout();
+            ts.LayoutCompleted += delegate { QueueSyncToolbarLayout(); };
+            toolbarBar.Resize += delegate { SyncToolbarLayout(); };
 
             var driveTable = new TableLayoutPanel
             {
@@ -318,24 +286,9 @@ namespace WinParted.UI
                 driveTable.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             driveTable.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
 
-            _lblDrive = new Label
-            {
-                Text = "Drive:",
-                AutoSize = true,
-                Anchor = AnchorStyles.Left,
-                Margin = new Padding(0, 0, ThemeManager.F8, 0),
-                Font = new Font("Segoe UI", 9.0f, FontStyle.Bold)
-            };
-            var lblDrive = _lblDrive;
-
-            _cmbDrives = new ComboBox
-            {
-                Dock = DockStyle.Fill,
-                Anchor = AnchorStyles.Left | AnchorStyles.Right,
-                Margin = new Padding(0, ThemeManager.F5, ThemeManager.F8, 0),
-                DropDownStyle = ComboBoxStyle.DropDownList
-            };
-            _cmbDrives.SelectedIndexChanged += (s, e) => OnDriveSelected();
+            _lblDrive = new Label { Text = "Drive:", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, ThemeManager.F8, 0), Font = new Font("Segoe UI", 9.0f, FontStyle.Bold) };
+            _cmbDrives = new ComboBox { Dock = DockStyle.Fill, Anchor = AnchorStyles.Left | AnchorStyles.Right, Margin = new Padding(0, ThemeManager.F5, ThemeManager.F8, 0), DropDownStyle = ComboBoxStyle.DropDownList };
+            _cmbDrives.SelectedIndexChanged += delegate { OnDriveSelected(); };
 
             _btnElevate = new Button
             {
@@ -346,33 +299,31 @@ namespace WinParted.UI
                 Margin = new Padding(ThemeManager.F5, 0, 0, 0),
                 Tag = "ElevateButton"
             };
-            _btnElevate.Click += (s, e) =>
+            _btnElevate.Click += delegate
             {
                 if (Win32DiskInterop.RelaunchAsAdministrator())
                     Close();
             };
 
-            driveTable.Controls.Add(lblDrive, 0, 0);
+            driveTable.Controls.Add(_lblDrive, 0, 0);
             driveTable.Controls.Add(_cmbDrives, 1, 0);
             if (!Win32DiskInterop.IsAdministrator())
                 driveTable.Controls.Add(_btnElevate, 2, 0);
-            driveRightPanel.Controls.Add(driveTable);
+            _driveRightPanel.Controls.Add(driveTable);
 
             toolbarBar.Controls.Add(ts);
-            toolbarBar.Controls.Add(driveRightPanel);
+            toolbarBar.Controls.Add(_driveRightPanel);
 
-            // 3. Full-Width Visual Golden Ratio Partition Ribbon (Fibonacci 144px height)
             _ribbon = new PartitionRibbonControl { Dock = DockStyle.Top, Height = ThemeManager.F144 };
-            _ribbon.SelectedPartitionChanged += (s, part) => OnRibbonSelectionChanged(part);
-            _ribbon.PartitionDoubleClicked += (s, part) => OnPartitionDoubleClicked(part);
-            _ribbon.PartitionContextMenuRequested += (part, pt) =>
+            _ribbon.SelectedPartitionChanged += delegate(object s, PartitionEntry part) { OnRibbonSelectionChanged(part); };
+            _ribbon.PartitionDoubleClicked += delegate(object s, PartitionEntry part) { OnPartitionDoubleClicked(part); };
+            _ribbon.PartitionContextMenuRequested += delegate(PartitionEntry part, Point pt)
             {
                 SyncGridSelectionToPartition(part);
                 UpdateActionStates();
                 _partContextMenu.Show(_ribbon, pt);
             };
 
-            // 4. Main Golden Ratio Split (61.8% Partition Workspace / 38.2% Pending Operations Queue)
             _mainSplit = new SplitContainer
             {
                 Size = new Size(1094, 610),
@@ -386,7 +337,7 @@ namespace WinParted.UI
             EnableDoubleBuffering(_mainSplit.Panel1);
             EnableDoubleBuffering(_mainSplit.Panel2);
             ThemeManager.ApplyGoldenSplitter(_mainSplit, true, ThemeManager.F233, ThemeManager.F144);
-            _mainSplit.Resize += (s, e) => ThemeManager.ApplyGoldenSplitter(_mainSplit, true, ThemeManager.F233, ThemeManager.F144);
+            _mainSplit.Resize += delegate { ThemeManager.ApplyGoldenSplitter(_mainSplit, true, ThemeManager.F233, ThemeManager.F144); };
 
             _deviceInfoPanel = new Panel
             {
@@ -398,7 +349,7 @@ namespace WinParted.UI
                 Tag = "SurfacePanel"
             };
             EnableDoubleBuffering(_deviceInfoPanel);
-            _deviceInfoPanel.Paint += (s, e) =>
+            _deviceInfoPanel.Paint += delegate(object s, PaintEventArgs e)
             {
                 Graphics g = e.Graphics;
                 g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
@@ -423,7 +374,7 @@ namespace WinParted.UI
                 Font = new Font("Segoe UI", 8.4f)
             };
             _deviceInfoPanel.Controls.Add(_lblDeviceInfo);
-            _deviceInfoPanel.ClientSizeChanged += (s, e) =>
+            _deviceInfoPanel.ClientSizeChanged += delegate
             {
                 if (_deviceInfoPanel != null && _lblDeviceInfo != null)
                 {
@@ -442,7 +393,7 @@ namespace WinParted.UI
                 Cursor = Cursors.VSplit
             };
             EnableDoubleBuffering(_deviceSplitter);
-            _deviceSplitter.Paint += (s, e) =>
+            _deviceSplitter.Paint += delegate(object s, PaintEventArgs e)
             {
                 int midX = _deviceSplitter.Width / 2;
                 int midY = _deviceSplitter.Height / 2;
@@ -452,8 +403,7 @@ namespace WinParted.UI
                     e.Graphics.DrawLine(linePen, midX, 0, midX, _deviceSplitter.Height);
                 using (var gripPen = new Pen(ThemeManager.TextSecondary, 1.5f))
                 {
-                    if (midY > 24)
-                        e.Graphics.DrawLine(gripPen, midX, midY - 14, midX, midY + 14);
+                    if (midY > 24) e.Graphics.DrawLine(gripPen, midX, midY - 14, midX, midY + 14);
                 }
             };
 
@@ -500,11 +450,11 @@ namespace WinParted.UI
             SetGridColumnSizing("Flags", 110, 89f);
             SetGridColumnSizing("Align", 96, 89f);
 
-            _gridPartitions.SelectionChanged += (s, e) => OnGridSelectionChanged();
+            _gridPartitions.SelectionChanged += delegate { OnGridSelectionChanged(); };
             _gridPartitions.CellDoubleClick += OnGridCellDoubleClick;
             _gridPartitions.CellPainting += OnGridCellPainting;
             _gridPartitions.MouseDown += OnGridMouseDown;
-            _gridPartitions.CellToolTipTextNeeded += (s, e) =>
+            _gridPartitions.CellToolTipTextNeeded += delegate(object s, DataGridViewCellToolTipTextNeededEventArgs e)
             {
                 if (e.RowIndex >= 0 && e.RowIndex < _gridPartitions.Rows.Count)
                 {
@@ -514,11 +464,12 @@ namespace WinParted.UI
                         e.ToolTipText = p.IsUnallocated
                             ? string.Format("Unallocated Space | Size: {0} | LBA: {1:N0}..{2:N0} (Offset 0x{3:X})",
                                 ByteFormatter.FormatBytes(p.PartitionLength), p.StartLba, p.EndLba, p.StartingOffset)
-                            : string.Format("{0} ({1}) | Label: {2}\nLBA: {3:N0}..{4:N0} (Offset 0x{5:X})\nFlags: {6}",
+                            : string.Format("{0} ({1}) | Label: {2}\nLBA: {3:N0}..{4:N0} (Offset 0x{5:X})\nFlags: {6}{7}",
                                 p.ShortDeviceName, FileSystemColors.GetDisplayName(p.FileSystem),
                                 string.IsNullOrEmpty(p.Label) ? "(none)" : p.Label,
                                 p.StartLba, p.EndLba, p.StartingOffset,
-                                string.IsNullOrEmpty(p.FlagsSummary) ? "(none)" : p.FlagsSummary);
+                                string.IsNullOrEmpty(p.FlagsSummary) ? "(none)" : p.FlagsSummary,
+                                !string.IsNullOrEmpty(p.OsProtectionReason) ? ("\nOS Protection: " + p.OsProtectionReason) : "");
                     }
                 }
             };
@@ -528,22 +479,9 @@ namespace WinParted.UI
             _mainSplit.Panel1.Controls.Add(_deviceSplitter);
             _mainSplit.Panel1.Controls.Add(_deviceInfoPanel);
 
-            var opsHeader = new Panel
-            {
-                Dock = DockStyle.Top,
-                Height = 36,
-                Padding = new Padding(ThemeManager.F13, 4, ThemeManager.F13, 4),
-                Tag = "ElevatedPanel"
-            };
+            var opsHeader = new Panel { Dock = DockStyle.Top, Height = 36, Padding = new Padding(ThemeManager.F13, 4, ThemeManager.F13, 4), Tag = "ElevatedPanel" };
             EnableDoubleBuffering(opsHeader);
-            opsHeader.Controls.Add(new Label
-            {
-                Text = "Pending Operations Queue",
-                Dock = DockStyle.Left,
-                AutoSize = true,
-                Padding = new Padding(0, ThemeManager.F5, 0, 0),
-                Font = new Font("Segoe UI", 8.8f, FontStyle.Bold)
-            });
+            opsHeader.Controls.Add(new Label { Text = "Pending Operations Queue", Dock = DockStyle.Left, AutoSize = true, Padding = new Padding(0, ThemeManager.F5, 0, 0), Font = new Font("Segoe UI", 8.8f, FontStyle.Bold) });
 
             _opsQuickFlow = new FlowLayoutPanel
             {
@@ -557,32 +495,25 @@ namespace WinParted.UI
                 Tag = "ElevatedPanel"
             };
             _btnOpsApplyQuick = new Button { Text = "Apply", Size = new Size(ThemeManager.F89, 26), Margin = new Padding(0, 0, ThemeManager.F5, 0), Tag = "PrimaryButton" };
-            _btnOpsApplyQuick.Click += (s, e) => ApplyOperations();
+            _btnOpsApplyQuick.Click += delegate { ApplyOperations(); };
             _btnOpsUndoQuick = new Button { Text = "Undo", Size = new Size(ThemeManager.F55, 26), Margin = new Padding(0, 0, ThemeManager.F5, 0), Tag = "TonalButton" };
-            _btnOpsUndoQuick.Click += (s, e) => UndoOperation();
+            _btnOpsUndoQuick.Click += delegate { UndoOperation(); };
             _btnOpsClearQuick = new Button { Text = "Clear", Size = new Size(ThemeManager.F55, 26), Margin = new Padding(0) };
-            _btnOpsClearQuick.Click += (s, e) => ClearOperations();
+            _btnOpsClearQuick.Click += delegate { ClearOperations(); };
             _opsQuickFlow.Controls.Add(_btnOpsApplyQuick);
             _opsQuickFlow.Controls.Add(_btnOpsUndoQuick);
             _opsQuickFlow.Controls.Add(_btnOpsClearQuick);
             opsHeader.Controls.Add(_opsQuickFlow);
-            opsHeader.Resize += (s, e) => SyncOpsQuickFlowWidth();
+            opsHeader.Resize += delegate { SyncOpsQuickFlowWidth(); };
 
-            _lvOperations = new ListView
-            {
-                Dock = DockStyle.Fill,
-                View = View.Details,
-                FullRowSelect = true,
-                GridLines = false,
-                BorderStyle = BorderStyle.None
-            };
+            _lvOperations = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, GridLines = false, BorderStyle = BorderStyle.None };
             _lvOperations.Columns.Add("#", ThemeManager.F55);
             _lvOperations.Columns.Add("Disk", ThemeManager.F144);
             _lvOperations.Columns.Add("Operation Summary", 340);
             _lvOperations.Columns.Add("Details", 550);
             _lvOperations.Columns.Add("Risk", ThemeManager.F89);
-            _lvOperations.Resize += (s, e) => AutoSizeOperationsColumns();
-            _lvOperations.DoubleClick += (s, e) =>
+            _lvOperations.Resize += delegate { AutoSizeOperationsColumns(); };
+            _lvOperations.DoubleClick += delegate
             {
                 if (_lvOperations.SelectedItems.Count > 0 && _lvOperations.SelectedItems[0].Tag is PendingOperation)
                 {
@@ -595,14 +526,7 @@ namespace WinParted.UI
             _mainSplit.Panel2.Controls.Add(_lvOperations);
             _mainSplit.Panel2.Controls.Add(opsHeader);
 
-            // 5. Status Bar
-            var statusPanel = new Panel
-            {
-                Dock = DockStyle.Bottom,
-                Height = ThemeManager.F34,
-                Padding = new Padding(ThemeManager.F13, ThemeManager.F5, ThemeManager.F13, ThemeManager.F5),
-                Tag = "StatusBar"
-            };
+            var statusPanel = new Panel { Dock = DockStyle.Bottom, Height = ThemeManager.F34, Padding = new Padding(ThemeManager.F13, ThemeManager.F5, ThemeManager.F13, ThemeManager.F5), Tag = "StatusBar" };
             EnableDoubleBuffering(statusPanel);
             _lblStatus = new Label { Dock = DockStyle.Fill, Text = "0 operations pending", Font = new Font("Segoe UI", 8.8f), TextAlign = ContentAlignment.MiddleLeft };
             _lblArchBadge = new Label
@@ -618,28 +542,27 @@ namespace WinParted.UI
             statusPanel.Controls.Add(_lblStatus);
             statusPanel.Controls.Add(_lblArchBadge);
 
-            // Context Menu
             _partContextMenu = new ContextMenuStrip();
-            _partContextMenu.Items.Add("New...", null, (s, e) => QueueNewPartition());
-            _partContextMenu.Items.Add("Resize / Move...", null, (s, e) => QueueResizeMovePartition());
-            _partContextMenu.Items.Add("Delete", null, (s, e) => QueueDeletePartition());
+            _partContextMenu.Items.Add("New...", null, delegate { QueueNewPartition(); });
+            _partContextMenu.Items.Add("Resize / Move...", null, delegate { QueueResizeMovePartition(); });
+            _partContextMenu.Items.Add("Delete", null, delegate { QueueDeletePartition(); });
             _partContextMenu.Items.Add(new ToolStripSeparator());
-            _partContextMenu.Items.Add("Copy", null, (s, e) => CopySelectedPartition());
-            _partContextMenu.Items.Add("Paste", null, (s, e) => PastePartitionToUnallocated());
+            _partContextMenu.Items.Add("Copy", null, delegate { CopySelectedPartition(); });
+            _partContextMenu.Items.Add("Paste", null, delegate { PastePartitionToUnallocated(); });
             _partContextMenu.Items.Add(new ToolStripSeparator());
-            var ctxFormatTo = new ToolStripMenuItem("Format to");
-            ctxFormatTo.DropDownItems.AddRange(BuildFormatToMenuItems());
-            _partContextMenu.Items.Add(ctxFormatTo);
-            _partContextMenu.Items.Add("Label / Name...", null, (s, e) => QueueLabelPartition());
-            _partContextMenu.Items.Add("Manage Flags...", null, (s, e) => QueueManageFlags());
-            _partContextMenu.Items.Add("Secure Wipe...", null, (s, e) => QueueWipePartition());
+            _ctxFormatTo = new ToolStripMenuItem("Format to");
+            _ctxFormatTo.DropDownItems.AddRange(BuildFormatToMenuItems());
+            _partContextMenu.Items.Add(_ctxFormatTo);
+            _partContextMenu.Items.Add("Check / Verify Filesystem...", null, delegate { QueueCheckPartition(); });
+            _partContextMenu.Items.Add("Label / Name...", null, delegate { QueueLabelPartition(); });
+            _partContextMenu.Items.Add("Manage Flags...", null, delegate { QueueManageFlags(); });
+            _partContextMenu.Items.Add("Secure Wipe...", null, delegate { QueueWipePartition(); });
             _partContextMenu.Items.Add(new ToolStripSeparator());
-            _partContextMenu.Items.Add("Mount / Unmount Read-Only", null, (s, e) => ToggleReadOnlyMount());
-            _partContextMenu.Items.Add("Browse Filesystem (File Explorer)...", null, (s, e) => BrowseNonMicrosoftFileSystem());
+            _partContextMenu.Items.Add("Mount / Unmount Read-Only", null, delegate { ToggleReadOnlyMount(); });
+            _partContextMenu.Items.Add("Browse Filesystem (Read-Only Explorer)...", null, delegate { BrowseNonMicrosoftFileSystem(); });
             _partContextMenu.Items.Add(new ToolStripSeparator());
-            _partContextMenu.Items.Add("Information / Hex Sector Inspector...", null, (s, e) => OpenHexInspectorAtSelected());
+            _partContextMenu.Items.Add("Information / Hex Sector Inspector...", null, delegate { OpenHexInspectorAtSelected(); });
 
-            // Assemble form docking order carefully (last added docks outermost)
             Controls.Add(_mainSplit);
             Controls.Add(_ribbon);
             Controls.Add(toolbarBar);
@@ -648,48 +571,71 @@ namespace WinParted.UI
             EnableDoubleBuffering(this);
 
             ThemeManager.ThemeChanged += OnThemeChangedHandler;
-            Load += (s, e) =>
+            Load += delegate
             {
                 ThemeManager.ApplyGoldenSplitter(_mainSplit, true, ThemeManager.F233, ThemeManager.F144);
                 SyncOpsQuickFlowWidth();
                 SyncToolbarLayout();
                 AutoSizeOperationsColumns();
             };
-            Shown += (s, e) =>
+            Shown += delegate
             {
                 SyncOpsQuickFlowWidth();
                 SyncToolbarLayout();
+                CheckIncompleteWalJournalsInteractive(false);
             };
-            FormClosed += (s, e) => ThemeManager.ThemeChanged -= OnThemeChangedHandler;
+            FormClosing += delegate(object s, FormClosingEventArgs e)
+            {
+                if (_isApplyingModal)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+            };
+            FormClosed += delegate { ThemeManager.ThemeChanged -= OnThemeChangedHandler; };
             ApplyMainFormTheme();
         }
 
         private ToolStripItem[] BuildFormatToMenuItems()
         {
-            FileSystemType[] formats = new FileSystemType[]
-            {
-                FileSystemType.NTFS, FileSystemType.FAT32, FileSystemType.FAT16, FileSystemType.exFAT, FileSystemType.ReFS,
-                FileSystemType.Ext4, FileSystemType.Ext3, FileSystemType.Ext2, FileSystemType.Btrfs, FileSystemType.XFS,
-                FileSystemType.F2FS, FileSystemType.ZFS, FileSystemType.SquashFS, FileSystemType.ISO9660, FileSystemType.UDF,
-                FileSystemType.LinuxSwap, FileSystemType.LVM2, FileSystemType.APFS, FileSystemType.HFSPlus, FileSystemType.HFS,
-                FileSystemType.RAW
-            };
+            bool isUnattachedImg = _currentPreviewDisk != null && _currentPreviewDisk.IsVirtualImage && !_currentPreviewDisk.IsLoopbackAttachedVhd;
+            PartitionTableStyle style = _currentPreviewDisk != null ? _currentPreviewDisk.PartitionStyle : PartitionTableStyle.GPT;
+            var allowed = FileSystemCapabilities.GetFormattableFileSystems(isUnattachedImg, style);
 
             var items = new List<ToolStripItem>();
-            for (int i = 0; i < formats.Length; i++)
+            for (int i = 0; i < allowed.Count; i++)
             {
-                FileSystemType targetFs = formats[i];
+                FileSystemType targetFs = allowed[i];
                 var mi = new ToolStripMenuItem(FileSystemColors.GetDisplayName(targetFs));
-                mi.Click += (s, e) => QueueFormatPartitionTo(targetFs);
+                mi.Click += delegate { QueueFormatPartitionTo(targetFs); };
                 items.Add(mi);
-                if (targetFs == FileSystemType.ReFS || targetFs == FileSystemType.LinuxSwap)
+                if (targetFs == FileSystemType.FAT16 || targetFs == FileSystemType.LinuxSwap)
                     items.Add(new ToolStripSeparator());
             }
             items.Add(new ToolStripSeparator());
             var customItem = new ToolStripMenuItem("Custom Format Dialog (with Label)...");
-            customItem.Click += (s, e) => QueueFormatPartition();
+            customItem.Click += delegate { QueueFormatPartition(); };
             items.Add(customItem);
             return items.ToArray();
+        }
+
+        private void RebuildFormatMenusForCurrentDisk()
+        {
+            if (_tbFormat != null)
+            {
+                _tbFormat.DropDownItems.Clear();
+                _tbFormat.DropDownItems.AddRange(BuildFormatToMenuItems());
+            }
+            if (_mPartFormatTo != null)
+            {
+                _mPartFormatTo.DropDownItems.Clear();
+                _mPartFormatTo.DropDownItems.AddRange(BuildFormatToMenuItems());
+            }
+            if (_ctxFormatTo != null)
+            {
+                _ctxFormatTo.DropDownItems.Clear();
+                _ctxFormatTo.DropDownItems.AddRange(BuildFormatToMenuItems());
+            }
         }
 
         private static Bitmap DrawGPartedToolbarIcon(string kind)
@@ -819,11 +765,7 @@ namespace WinParted.UI
         private void SetGridColumnSizing(string colName, int minWidth, float fillWeight)
         {
             var col = _gridPartitions.Columns[colName];
-            if (col != null)
-            {
-                col.MinimumWidth = minWidth;
-                col.FillWeight = fillWeight;
-            }
+            if (col != null) { col.MinimumWidth = minWidth; col.FillWeight = fillWeight; }
         }
 
         private void AutoSizeOperationsColumns()
@@ -836,8 +778,8 @@ namespace WinParted.UI
             int c1 = ThemeManager.F144;
             int c4 = ThemeManager.F89;
             int remaining = Math.Max(ThemeManager.F233, avail - c0 - c1 - c4 - 2);
-            int c2 = Math.Max(ThemeManager.F144, ThemeManager.GoldenMinor(remaining)); // 38.2% Operation Summary
-            int c3 = Math.Max(ThemeManager.F144, remaining - c2);                    // 61.8% Details
+            int c2 = Math.Max(ThemeManager.F144, ThemeManager.GoldenMinor(remaining));
+            int c3 = Math.Max(ThemeManager.F144, remaining - c2);
 
             _lvOperations.Columns[0].Width = c0;
             _lvOperations.Columns[1].Width = c1;
@@ -846,10 +788,6 @@ namespace WinParted.UI
             _lvOperations.Columns[4].Width = c4;
         }
 
-        /// <summary>
-        /// Ensures the right-aligned Quick Actions flow panel in the Pending Operations header
-        /// is always wide enough to render Apply, Undo, and Clear without horizontal clipping.
-        /// </summary>
         private void SyncOpsQuickFlowWidth()
         {
             if (_opsQuickFlow == null || _opsQuickFlow.IsDisposed || _btnOpsApplyQuick == null || _btnOpsUndoQuick == null || _btnOpsClearQuick == null)
@@ -864,49 +802,20 @@ namespace WinParted.UI
                 _opsQuickFlow.Width = neededW;
         }
 
-        /// <summary>
-        /// Schedules a single deferred toolbar layout pass via <see cref="Control.BeginInvoke"/> so
-        /// <see cref="UpdateDriveSelectorLayout"/> never modifies docked control widths inside an active
-        /// WinForms layout transaction.
-        /// </summary>
         private void QueueSyncToolbarLayout()
         {
-            if (_toolbarLayoutQueued || IsDisposed || !IsHandleCreated)
-                return;
+            if (_toolbarLayoutQueued || IsDisposed || !IsHandleCreated) return;
             _toolbarLayoutQueued = true;
             BeginInvoke(new Action(delegate
             {
                 _toolbarLayoutQueued = false;
-                if (!IsDisposed)
-                    SyncToolbarLayout();
+                if (!IsDisposed) SyncToolbarLayout();
             }));
         }
 
-        /// <summary>
-        /// Sums the total horizontal pixel width required to render all available toolbar items on one row.
-        /// </summary>
-        private int MeasureToolStripSingleRowItemsWidth()
-        {
-            if (_mainToolStrip == null || _mainToolStrip.IsDisposed)
-                return 0;
-            int sum = 0;
-            foreach (ToolStripItem tsItem in _mainToolStrip.Items)
-            {
-                if (!tsItem.Available) continue;
-                int w = tsItem.Width > 0 ? tsItem.Width : tsItem.GetPreferredSize(Size.Empty).Width;
-                sum += w + tsItem.Margin.Horizontal;
-            }
-            return sum;
-        }
-
-        /// <summary>
-        /// Computes the minimum width needed so the toolbar wraps into at most two horizontal rows
-        /// instead of shrinking the Drive selector prematurely on narrower windows.
-        /// </summary>
         private int MeasureToolStripTwoRowMinWidth()
         {
-            if (_mainToolStrip == null || _mainToolStrip.IsDisposed)
-                return 240;
+            if (_mainToolStrip == null || _mainToolStrip.IsDisposed) return 240;
             int totalW = 0;
             int maxItemW = 0;
             foreach (ToolStripItem tsItem in _mainToolStrip.Items)
@@ -916,21 +825,14 @@ namespace WinParted.UI
                 totalW += w;
                 if (w > maxItemW) maxItemW = w;
             }
-            // Half the total width plus the widest item guarantees greedy row 1 leaves < half for row 2
             return (totalW + 1) / 2 + maxItemW + _mainToolStrip.Padding.Horizontal + ThemeManager.F8;
         }
 
-        /// <summary>
-        /// Dynamically sizes the Drive selector container up to the exact length of the longest device
-        /// name and capacity (never wider), allowing the action toolbar to compress to two horizontal
-        /// rows when the window becomes narrower.
-        /// </summary>
         private void UpdateDriveSelectorLayout()
         {
             if (_toolbarBar == null || _toolbarBar.IsDisposed || _driveRightPanel == null || _driveRightPanel.IsDisposed || _cmbDrives == null || _cmbDrives.IsDisposed)
                 return;
-            if (_toolbarBar.ClientSize.Width < 300)
-                return;
+            if (_toolbarBar.ClientSize.Width < 300) return;
 
             int maxTextW = 140;
             Font driveFont = _cmbDrives.Font ?? Font;
@@ -946,13 +848,6 @@ namespace WinParted.UI
                     if (w > maxTextW) maxTextW = w;
                 }
             }
-            if (_cmbDrives.Items.Count == 0 && _currentPreviewDisk != null && !string.IsNullOrEmpty(_currentPreviewDisk.DisplayName))
-            {
-                int w = TextRenderer.MeasureText(_currentPreviewDisk.DisplayName, driveFont, probeBounds, measureFlags).Width;
-                if (w > maxTextW) maxTextW = w;
-            }
-
-            // Expand up to the exact length of the longest device name + size (plus combo chrome), never wider
             int desiredComboW = maxTextW + 38;
             int desiredDropDownW = Math.Min(1000, Math.Max(desiredComboW, _cmbDrives.Width));
             if (_cmbDrives.DropDownWidth != desiredDropDownW)
@@ -977,17 +872,12 @@ namespace WinParted.UI
             }
         }
 
-        /// <summary>
-        /// Synchronizes <see cref="_driveRightPanel"/> width and compresses <see cref="_mainToolStrip"/>
-        /// between one horizontal row (height 55px) and two horizontal rows (height 74px) as needed.
-        /// </summary>
         private void SyncToolbarLayout()
         {
             if (_isSyncingToolbarLayout) return;
             if (_toolbarBar == null || _toolbarBar.IsDisposed || _mainToolStrip == null || _mainToolStrip.IsDisposed || _driveRightPanel == null || _driveRightPanel.IsDisposed)
                 return;
-            if (_toolbarBar.ClientSize.Width < 300)
-                return;
+            if (_toolbarBar.ClientSize.Width < 300) return;
 
             _isSyncingToolbarLayout = true;
             try
@@ -1061,32 +951,7 @@ namespace WinParted.UI
 
         private static string GetWritableDemoDiskPath()
         {
-            string[] candidates = new string[]
-            {
-                Path.Combine(Path.GetTempPath(), "WinParted_sandbox_demo_disk.img"),
-                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "sandbox_demo_disk.img"),
-                Path.Combine(Environment.CurrentDirectory, "sandbox_demo_disk.img")
-            };
-            foreach (string path in candidates)
-            {
-                try
-                {
-                    if (File.Exists(path))
-                    {
-                        using (var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
-                            return path;
-                    }
-                    string dir = Path.GetDirectoryName(path);
-                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                        Directory.CreateDirectory(dir);
-                    string probe = Path.Combine(dir, ".wp_write_probe_" + Guid.NewGuid().ToString("N"));
-                    File.WriteAllBytes(probe, new byte[1]);
-                    File.Delete(probe);
-                    return path;
-                }
-                catch { }
-            }
-            return candidates[0];
+            return Path.Combine(Path.GetTempPath(), "WinParted_sandbox_demo_disk.img");
         }
 
         private void LoadInitialDisks()
@@ -1094,48 +959,201 @@ namespace WinParted.UI
             RefreshAllDisks();
         }
 
+        private void CheckIncompleteWalJournalsInteractive(bool showWhenNone)
+        {
+            try
+            {
+                var incomplete = WalMoveJournal.ScanIncompleteJournals();
+                if (incomplete == null || incomplete.Count == 0)
+                {
+                    if (showWhenNone)
+                        MessageBox.Show(this, "No incomplete WAL sector-move journals were found.", "WAL Crash Recovery", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+
+                for (int i = 0; i < incomplete.Count; i++)
+                {
+                    var j = incomplete[i];
+                    DiskInfo matchedDisk = null;
+                    foreach (var d in _queueManager.BaselineDisks)
+                    {
+                        if (d.GetFingerprint().ComputeStableToken() == j.FingerprintToken ||
+                            (j.IsVirtualImage && d.IsVirtualImage && string.Equals(d.BackingFilePath, j.TargetDiskDeviceOrImagePath, StringComparison.OrdinalIgnoreCase)) ||
+                            (!j.IsVirtualImage && !d.IsVirtualImage && ((j.PartitionStyle == PartitionTableStyle.GPT && d.GptDiskGuid == j.GptDiskGuid) || (j.PartitionStyle == PartitionTableStyle.MBR && d.MbrSignature == j.MbrSignature))))
+                        {
+                            matchedDisk = d;
+                            break;
+                        }
+                    }
+
+                    string diskDesc = matchedDisk != null ? matchedDisk.DisplayName : j.TargetDiskDeviceOrImagePath;
+                    var dr = MessageBox.Show(
+                        this,
+                        string.Format(
+                            "Incomplete Write-Ahead Log (WAL) move journal detected!\n\n" +
+                            "Journal : {0}\n" +
+                            "Target  : {1}\n" +
+                            "Move    : 0x{2:X} -> 0x{3:X} ({4})\n" +
+                            "Progress: {5} / {6} batches committed\n\n" +
+                            "Roll forward and finish this interrupted partition move safely now?",
+                            Path.GetFileName(j.JournalFilePath),
+                            diskDesc,
+                            j.SourceOffset,
+                            j.DestinationOffset,
+                            ByteFormatter.FormatBytes(j.TotalLength),
+                            j.CommittedBatches,
+                            j.TotalBatches),
+                        "WAL Power-Loss Recovery",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning);
+
+                    if (dr == DialogResult.Yes)
+                    {
+                        if (matchedDisk == null && j.IsVirtualImage && File.Exists(j.TargetDiskDeviceOrImagePath))
+                        {
+                            matchedDisk = RawDiskEngine.LoadVirtualDisk(j.TargetDiskDeviceOrImagePath, _nextVirtualDiskNumber++);
+                            _mountedVirtualDisks.Add(matchedDisk);
+                        }
+                        if (matchedDisk == null)
+                        {
+                            MessageBox.Show(this, "Target disk for this WAL journal is not currently connected/mounted.", "WAL Recovery", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            continue;
+                        }
+
+                        WalMoveJournal.RollForwardAndCommit(j, matchedDisk, null, null);
+                        RefreshAllDisks();
+                        MessageBox.Show(this, "Interrupted partition move rolled forward and committed cleanly.", "WAL Recovery Complete", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "WAL journal recovery error:\n" + ex.Message, "WAL Recovery Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void AttachLoopbackVhdInteractive()
+        {
+            if (!Win32DiskInterop.IsAdministrator())
+            {
+                var dr = MessageBox.Show(this,
+                    "Attaching a VHD/VHDX via Windows VirtDisk loopback requires Administrator privileges.\n\nRestart WinParted as Administrator?",
+                    "Administrator Required", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (dr == DialogResult.Yes && Win32DiskInterop.RelaunchAsAdministrator())
+                    Close();
+                return;
+            }
+
+            using (var ofd = new OpenFileDialog { Filter = "Virtual Hard Disks (*.vhd;*.vhdx)|*.vhd;*.vhdx|All files (*.*)|*.*" })
+            {
+                if (ofd.ShowDialog(this) != DialogResult.OK) return;
+                int physDiskNum;
+                string physPath;
+                string err;
+                if (!Win32DiskInterop.AttachVirtualDiskLoopback(ofd.FileName, false, false, out physPath, out physDiskNum, out err))
+                {
+                    MessageBox.Show(this, "Failed to attach virtual disk:\n" + err, "Attach VHD/VHDX", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                if (!_attachedLoopbackPaths.Contains(ofd.FileName, StringComparer.OrdinalIgnoreCase))
+                    _attachedLoopbackPaths.Add(ofd.FileName);
+
+                RefreshAllDisks();
+                SelectDiskByNumber(physDiskNum);
+                _lblStatus.Text = string.Format("Attached loopback VHD '{0}' as Physical Disk {1}", Path.GetFileName(ofd.FileName), physDiskNum);
+            }
+        }
+
+        private void DetachLoopbackVhdInteractive()
+        {
+            if (!Win32DiskInterop.IsAdministrator())
+            {
+                MessageBox.Show(this, "Detaching a loopback VHD/VHDX requires Administrator privileges.", "Administrator Required", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            using (var ofd = new OpenFileDialog { Filter = "Virtual Hard Disks (*.vhd;*.vhdx)|*.vhd;*.vhdx|All files (*.*)|*.*" })
+            {
+                if (_attachedLoopbackPaths.Count > 0)
+                    ofd.FileName = _attachedLoopbackPaths[_attachedLoopbackPaths.Count - 1];
+                if (ofd.ShowDialog(this) != DialogResult.OK) return;
+
+                string err;
+                if (!Win32DiskInterop.DetachVirtualDiskLoopback(ofd.FileName, out err))
+                {
+                    MessageBox.Show(this, "Failed to detach virtual disk:\n" + err, "Detach VHD/VHDX", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                _attachedLoopbackPaths.RemoveAll(p => string.Equals(p, ofd.FileName, StringComparison.OrdinalIgnoreCase));
+                RefreshAllDisks();
+                _lblStatus.Text = "Detached loopback VHD: " + Path.GetFileName(ofd.FileName);
+            }
+        }
+
         private void CreateAndMountDemoDisk()
         {
             string demoPath = GetWritableDemoDiskPath();
-            ReadOnlyFileSystemMountEngine.PurgeDiskOverlaysAndCache(90);
+            ReadOnlyFileSystemMountEngine.UnmountDisk(90);
             var demo = RawDiskEngine.CreateDemoVirtualDisk(demoPath, 90);
             _mountedVirtualDisks.RemoveAll(d => string.Equals(d.BackingFilePath, demoPath, StringComparison.OrdinalIgnoreCase));
             _mountedVirtualDisks.Add(demo);
             _queueManager.ClearAll();
             RefreshAllDisks();
             SelectDiskByNumber(90);
-            _lblStatus.Text = "Created fresh 128 MiB multi-OS sandbox virtual disk: " + demoPath;
+            _lblStatus.Text = "Created 128 MiB multi-OS spec-compliant virtual disk: " + demoPath;
         }
 
         private void OpenVirtualDiskDialog()
         {
-            using (var ofd = new OpenFileDialog { Filter = "Disk Images (*.img;*.vhd;*.bin)|*.img;*.vhd;*.bin|All files (*.*)|*.*" })
+            using (var ofd = new OpenFileDialog { Filter = "Disk Images (*.img;*.vhd;*.vhdx;*.bin)|*.img;*.vhd;*.vhdx;*.bin|All files (*.*)|*.*" })
             {
                 if (ofd.ShowDialog(this) == DialogResult.OK)
                 {
-                    var existing = _mountedVirtualDisks.FirstOrDefault(d => string.Equals(d.BackingFilePath, ofd.FileName, StringComparison.OrdinalIgnoreCase));
-                    int diskNum = existing != null ? existing.DiskNumber : _nextVirtualDiskNumber++;
-                    ReadOnlyFileSystemMountEngine.UnmountDisk(diskNum);
-                    var vdisk = RawDiskEngine.LoadVirtualDisk(ofd.FileName, diskNum);
-                    _mountedVirtualDisks.RemoveAll(d => string.Equals(d.BackingFilePath, ofd.FileName, StringComparison.OrdinalIgnoreCase));
-                    _mountedVirtualDisks.Add(vdisk);
-                    RefreshAllDisks();
-                    SelectDiskByNumber(vdisk.DiskNumber);
+                    try
+                    {
+                        var existing = _mountedVirtualDisks.FirstOrDefault(d => string.Equals(d.BackingFilePath, ofd.FileName, StringComparison.OrdinalIgnoreCase));
+                        int diskNum = existing != null ? existing.DiskNumber : _nextVirtualDiskNumber++;
+                        ReadOnlyFileSystemMountEngine.UnmountDisk(diskNum);
+                        var vdisk = RawDiskEngine.LoadVirtualDisk(ofd.FileName, diskNum);
+                        _mountedVirtualDisks.RemoveAll(d => string.Equals(d.BackingFilePath, ofd.FileName, StringComparison.OrdinalIgnoreCase));
+                        _mountedVirtualDisks.Add(vdisk);
+                        RefreshAllDisks();
+                        SelectDiskByNumber(vdisk.DiskNumber);
+                    }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show(this, ex.Message, "Open Virtual Disk", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
                 }
             }
         }
 
         private void CreateBlankVirtualDiskDialog()
         {
-            using (var sfd = new SaveFileDialog { Filter = "Raw Disk Image (*.img)|*.img", FileName = "blank_64mb.img" })
+            using (var sfd = new SaveFileDialog { Filter = "Raw Disk Image (*.img)|*.img|Fixed Virtual Hard Disk (*.vhd)|*.vhd", FileName = "blank_64mb.img" })
             {
                 if (sfd.ShowDialog(this) == DialogResult.OK)
                 {
                     var existing = _mountedVirtualDisks.FirstOrDefault(d => string.Equals(d.BackingFilePath, sfd.FileName, StringComparison.OrdinalIgnoreCase));
                     int diskNum = existing != null ? existing.DiskNumber : _nextVirtualDiskNumber++;
-                    ReadOnlyFileSystemMountEngine.PurgeDiskOverlaysAndCache(diskNum);
-                    var vdisk = RawDiskEngine.CreateBlankVirtualDisk(sfd.FileName, 64L * 1048576L, PartitionTableStyle.GPT);
-                    vdisk.DiskNumber = diskNum;
+                    ReadOnlyFileSystemMountEngine.UnmountDisk(diskNum);
+
+                    DiskInfo vdisk;
+                    if (sfd.FileName.EndsWith(".vhd", StringComparison.OrdinalIgnoreCase))
+                    {
+                        VhdContainerHelper.CreateBlankFixedVhdFile(sfd.FileName, 64L * 1048576L, Guid.NewGuid());
+                        vdisk = RawDiskEngine.LoadVirtualDisk(sfd.FileName, diskNum);
+                        vdisk.PartitionStyle = PartitionTableStyle.GPT;
+                        vdisk.GptDiskGuid = Guid.NewGuid();
+                        RawDiskEngine.WritePartitionTable(vdisk);
+                        vdisk = RawDiskEngine.LoadVirtualDisk(sfd.FileName, diskNum);
+                    }
+                    else
+                    {
+                        vdisk = RawDiskEngine.CreateBlankVirtualDisk(sfd.FileName, 64L * 1048576L, PartitionTableStyle.GPT);
+                        vdisk.DiskNumber = diskNum;
+                    }
+
                     _mountedVirtualDisks.RemoveAll(d => string.Equals(d.BackingFilePath, sfd.FileName, StringComparison.OrdinalIgnoreCase));
                     _mountedVirtualDisks.Add(vdisk);
                     RefreshAllDisks();
@@ -1151,7 +1169,7 @@ namespace WinParted.UI
             for (int i = 0; i < _mountedVirtualDisks.Count; i++)
             {
                 if (File.Exists(_mountedVirtualDisks[i].BackingFilePath))
-                    _mountedVirtualDisks[i] = RawDiskEngine.LoadVirtualDisk(_mountedVirtualDisks[i].BackingFilePath, _mountedVirtualDisks[i].DiskNumber);
+                    _mountedVirtualDisks[i] = RawDiskEngine.LoadVirtualDisk(_mountedVirtualDisks[i].BackingFilePath, _mountedVirtualDisks[i].DiskNumber, _mountedVirtualDisks[i].LogicalSectorSize);
             }
 
             _queueManager.SetBaselineDisks(physical, _mountedVirtualDisks);
@@ -1193,10 +1211,8 @@ namespace WinParted.UI
                 var d = _cmbDrives.Items[i] as DiskInfo;
                 if (d != null && d.DiskNumber == diskNum)
                 {
-                    if (_cmbDrives.SelectedIndex != i)
-                        _cmbDrives.SelectedIndex = i;
-                    else
-                        OnDriveSelected();
+                    if (_cmbDrives.SelectedIndex != i) _cmbDrives.SelectedIndex = i;
+                    else OnDriveSelected();
                     return;
                 }
             }
@@ -1209,6 +1225,7 @@ namespace WinParted.UI
             if (sel != null)
             {
                 _currentPreviewDisk = _queueManager.GetPreviewDisk(sel.DiskNumber) ?? sel;
+                RebuildFormatMenusForCurrentDisk();
                 RenderCurrentDisk();
             }
         }
@@ -1218,22 +1235,18 @@ namespace WinParted.UI
             if (_currentPreviewDisk == null) return;
 
             var layout = _currentPreviewDisk.GetFullLayoutWithUnallocated();
-
-            // Determine previously remembered partition offset for this disk
             PartitionEntry remembered = null;
             long savedOffset;
             if (_selectedOffsetByDisk.TryGetValue(_currentPreviewDisk.DiskNumber, out savedOffset))
-            {
                 remembered = layout.FirstOrDefault(p => p.StartingOffset == savedOffset);
-            }
             if (remembered == null && layout.Count > 0)
-            {
                 remembered = layout.FirstOrDefault(p => !p.IsUnallocated) ?? layout[0];
-            }
 
             bool isProtectedSystemDisk = _currentPreviewDisk.IsSystemDisk && !_currentPreviewDisk.IsVirtualImage;
+            string statusNote = _currentPreviewDisk.IsVolumeManagerLocked
+                ? ("LOCKED (" + _currentPreviewDisk.VolumeManagerLockReason + ")")
+                : (isProtectedSystemDisk ? "YES (OS Ground-Truth Protected)" : "No (Fully Editable)");
 
-            // Populate Device Information panel
             _lblDeviceInfo.Text = string.Format(
                 "Model:\r\n  {0}\r\n" +
                 "Path:\r\n  {1}\r\n" +
@@ -1243,7 +1256,7 @@ namespace WinParted.UI
                 "Logical / Physical:\r\n  {6} / {7} bytes\r\n" +
                 "Partitions:\r\n  {8} active (max {9})\r\n" +
                 "Disk GUID / Sig:\r\n  {10}\r\n" +
-                "OS Boot Disk:\r\n  {11}",
+                "Protection:\r\n  {11}",
                 _currentPreviewDisk.Model,
                 _currentPreviewDisk.DevicePath,
                 ByteFormatter.FormatBytes(_currentPreviewDisk.TotalSizeBytes),
@@ -1252,11 +1265,10 @@ namespace WinParted.UI
                 _currentPreviewDisk.PartitionStyle == PartitionTableStyle.GPT ? (_currentPreviewDisk.GptCrcValid ? " (CRC Valid)" : " (CRC Error)") : "",
                 _currentPreviewDisk.LogicalSectorSize,
                 _currentPreviewDisk.PhysicalSectorSize,
-                _currentPreviewDisk.Partitions.Count(p => !p.IsUnallocated),
+                _currentPreviewDisk.Partitions.Count(p => !p.IsUnallocated && !p.IsExtendedContainer),
                 _currentPreviewDisk.MaxPartitions,
                 _currentPreviewDisk.PartitionStyle == PartitionTableStyle.GPT ? _currentPreviewDisk.GptDiskGuid.ToString() : string.Format("0x{0:X8}", _currentPreviewDisk.MbrSignature),
-                isProtectedSystemDisk ? "YES (Windows OS — Protected)" : "No (Fully Editable)"
-            );
+                statusNote);
 
             _suppressUiEvents = true;
             _gridPartitions.SuspendLayout();
@@ -1264,7 +1276,6 @@ namespace WinParted.UI
             {
                 _ribbon.SetLayout(layout, remembered);
 
-                // Populate Grid cleanly with Tags assigned before firing selection sync
                 _gridPartitions.Rows.Clear();
                 DataGridViewRow rowToSelect = null;
                 foreach (var p in layout)
@@ -1275,19 +1286,20 @@ namespace WinParted.UI
                     string nameOrLetter = p.IsUnallocated
                         ? "-"
                         : (roMount != null
-                            ? (roMount.ExperimentalWriteEnabled ? "[EXP-RW: " : "[RO: ") + roMount.MountPath + "]"
+                            ? "[RO: " + roMount.MountPath + "]"
                             : (string.IsNullOrEmpty(p.DriveLetter) ? p.PartitionName : p.DriveLetter));
 
                     string flagsText = p.FlagsSummary ?? "";
                     if (!p.IsUnallocated)
                     {
-                        bool isBootOrEsp = p.FileSystem == FileSystemType.EfiSystem ||
-                            p.MbrBootable ||
-                            flagsText.IndexOf("esp", StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool isBootOrEsp = p.FileSystem == FileSystemType.EfiSystem || p.MbrBootable ||
+                                           flagsText.IndexOf("esp", StringComparison.OrdinalIgnoreCase) >= 0;
                         if (p.IsSystemOrBoot && isProtectedSystemDisk)
-                            flagsText = string.IsNullOrEmpty(flagsText) ? "[OS Boot]" : (flagsText + " [OS Boot]");
+                            flagsText = string.IsNullOrEmpty(flagsText) ? "[OS Protected]" : (flagsText + " [OS Protected]");
                         else if (isBootOrEsp)
                             flagsText = string.IsNullOrEmpty(flagsText) ? "[ESP/Boot]" : (flagsText + " [ESP/Boot]");
+                        if (p.IsBitLockerEncrypted)
+                            flagsText = string.IsNullOrEmpty(flagsText) ? "[BitLocker]" : (flagsText + " [BitLocker]");
                     }
 
                     int rowIdx = _gridPartitions.Rows.Add(
@@ -1309,10 +1321,8 @@ namespace WinParted.UI
                         rowToSelect = row;
                 }
 
-                if (rowToSelect != null)
-                    rowToSelect.Selected = true;
-                else if (_gridPartitions.Rows.Count > 0)
-                    _gridPartitions.Rows[0].Selected = true;
+                if (rowToSelect != null) rowToSelect.Selected = true;
+                else if (_gridPartitions.Rows.Count > 0) _gridPartitions.Rows[0].Selected = true;
             }
             finally
             {
@@ -1364,6 +1374,7 @@ namespace WinParted.UI
                 if (hit.RowIndex >= 0)
                 {
                     _gridPartitions.Rows[hit.RowIndex].Selected = true;
+                    UpdateActionStates();
                     _partContextMenu.Show(_gridPartitions, e.Location);
                 }
             }
@@ -1383,14 +1394,8 @@ namespace WinParted.UI
         {
             if (_suppressUiEvents) return;
             _suppressUiEvents = true;
-            try
-            {
-                SyncGridSelectionToPartition(part);
-            }
-            finally
-            {
-                _suppressUiEvents = false;
-            }
+            try { SyncGridSelectionToPartition(part); }
+            finally { _suppressUiEvents = false; }
             if (_currentPreviewDisk != null && part != null)
                 _selectedOffsetByDisk[_currentPreviewDisk.DiskNumber] = part.StartingOffset;
             UpdateActionStates();
@@ -1423,60 +1428,54 @@ namespace WinParted.UI
                     if (!ReferenceEquals(_ribbon.SelectedPartition, p))
                     {
                         _suppressUiEvents = true;
-                        try
-                        {
-                            _ribbon.SelectPartition(p);
-                        }
-                        finally
-                        {
-                            _suppressUiEvents = false;
-                        }
+                        try { _ribbon.SelectPartition(p); }
+                        finally { _suppressUiEvents = false; }
                     }
                     UpdateActionStates();
                 }
             }
         }
 
-        private void RefreshMountBadgesAndActions()
-        {
-            if (_currentPreviewDisk != null && _gridPartitions != null)
-            {
-                foreach (DataGridViewRow row in _gridPartitions.Rows)
-                {
-                    var p = row.Tag as PartitionEntry;
-                    if (p == null || p.IsUnallocated) continue;
-                    var roMount = ReadOnlyFileSystemMountEngine.GetMount(_currentPreviewDisk.DiskNumber, p.StartingOffset);
-                    row.Cells["Name"].Value = roMount != null
-                        ? (roMount.ExperimentalWriteEnabled ? "[EXP-RW: " : "[RO: ") + roMount.MountPath + "]"
-                        : (string.IsNullOrEmpty(p.DriveLetter) ? p.PartitionName : p.DriveLetter);
-                }
-            }
-            UpdateActionStates();
-        }
-
         private void UpdateActionStates()
         {
             var sel = GetSelectedPartition();
+            bool hasDisk = _currentPreviewDisk != null;
+            bool volLocked = hasDisk && _currentPreviewDisk.IsVolumeManagerLocked;
             bool hasSel = sel != null;
             bool isUnalloc = hasSel && sel.IsUnallocated;
-            bool isPart = hasSel && !sel.IsUnallocated;
+            bool isPart = hasSel && !sel.IsUnallocated && !sel.IsExtendedContainer;
+            bool isUnattachedImg = hasDisk && _currentPreviewDisk.IsVirtualImage && !_currentPreviewDisk.IsLoopbackAttachedVhd;
+
             bool isOsProtectedPart = isPart &&
-                _currentPreviewDisk != null &&
+                hasDisk &&
                 !_currentPreviewDisk.IsVirtualImage &&
                 _currentPreviewDisk.IsSystemDisk &&
                 sel.IsSystemOrBoot;
 
-            _tbNew.Enabled = isUnalloc;
-            _tbDelete.Enabled = isPart && !isOsProtectedPart;
-            _tbResize.Enabled = isPart && !isOsProtectedPart;
-            _tbCopy.Enabled = isPart;
-            _tbPaste.Enabled = isUnalloc && _clipboardPartition != null;
-            _tbFormat.Enabled = isPart && !isOsProtectedPart;
-            _tbFlags.Enabled = isPart;
-            _tbWipe.Enabled = isPart && !isOsProtectedPart;
+            bool canOnlineVdsOnProtected = isOsProtectedPart &&
+                (sel.FileSystem == FileSystemType.NTFS || sel.FileSystem == FileSystemType.ReFS || (sel.IsBitLockerEncrypted && sel.IsBitLockerUnlocked));
+
+            string dummy;
+            bool canMovePart = isPart && !isOsProtectedPart && FileSystemCapabilities.CanMoveOrClone(sel.FileSystem, sel.IsBitLockerEncrypted, out dummy);
+            bool canResizePart = isPart && !(sel.FileSystem == FileSystemType.LinuxSwap && sel.IsSwapHibernated) &&
+                                 FileSystemCapabilities.CanResize(sel.FileSystem, isUnattachedImg, sel.IsBitLockerUnlocked, out dummy);
+
+            bool dummyRepair;
+            string dummyCheckDesc;
+            bool canCheck = isPart && FileSystemCapabilities.CanCheck(sel.FileSystem, isUnattachedImg, out dummyRepair, out dummyCheckDesc);
+
+            _tbNew.Enabled = isUnalloc && !volLocked;
+            _tbDelete.Enabled = isPart && !volLocked && !isOsProtectedPart;
+            _tbResize.Enabled = isPart && !volLocked && ((!isOsProtectedPart && (canResizePart || canMovePart)) || canOnlineVdsOnProtected);
+            _tbCopy.Enabled = isPart && FileSystemCapabilities.CanMoveOrClone(sel.FileSystem, sel.IsBitLockerEncrypted, out dummy);
+            _tbPaste.Enabled = isUnalloc && !volLocked && _clipboardPartition != null;
+            _tbFormat.Enabled = isPart && !volLocked && !isOsProtectedPart;
+            _tbCheck.Enabled = canCheck;
+            _tbFlags.Enabled = isPart && !volLocked;
+            _tbWipe.Enabled = isPart && !volLocked && !isOsProtectedPart;
 
             bool canRoMount = isPart && ReadOnlyFileSystemMountEngine.IsSupportedNonMicrosoftFs(sel.FileSystem);
-            bool isRoMounted = canRoMount && _currentPreviewDisk != null &&
+            bool isRoMounted = canRoMount && hasDisk &&
                 ReadOnlyFileSystemMountEngine.GetMount(_currentPreviewDisk.DiskNumber, sel.StartingOffset) != null;
             if (_tbMountRo != null)
             {
@@ -1498,8 +1497,7 @@ namespace WinParted.UI
         {
             if (e.RowIndex < 0) return;
             var p = _gridPartitions.Rows[e.RowIndex].Tag as PartitionEntry;
-            if (p != null)
-                OnPartitionDoubleClicked(p);
+            if (p != null) OnPartitionDoubleClicked(p);
         }
 
         private void OnPartitionDoubleClicked(PartitionEntry part)
@@ -1511,14 +1509,10 @@ namespace WinParted.UI
                 QueueNewPartition();
             else if (ReadOnlyFileSystemMountEngine.IsSupportedNonMicrosoftFs(part.FileSystem))
                 BrowseNonMicrosoftFileSystem();
-            else
+            else if (_tbResize.Enabled)
                 QueueResizeMovePartition();
         }
 
-        /// <summary>
-        /// Toggles read-only userspace mounting for the selected foreign/developer partition and opens
-        /// the standalone browser dialog when mounting succeeds.
-        /// </summary>
         private void ToggleReadOnlyMount()
         {
             var sel = GetSelectedPartition();
@@ -1572,8 +1566,7 @@ namespace WinParted.UI
         private void HandleReadOnlyMountException(Exception ex, PartitionEntry sel, string title)
         {
             var win32 = ex as Win32Exception;
-            bool accessDenied = (ex is UnauthorizedAccessException) ||
-                                (win32 != null && win32.NativeErrorCode == 5);
+            bool accessDenied = (ex is UnauthorizedAccessException) || (win32 != null && win32.NativeErrorCode == 5);
             if (_currentPreviewDisk != null && !_currentPreviewDisk.IsVirtualImage &&
                 !Win32DiskInterop.IsAdministrator() && (accessDenied || !_currentPreviewDisk.CanRawRead))
             {
@@ -1591,7 +1584,6 @@ namespace WinParted.UI
                     Close();
                 return;
             }
-
             MessageBox.Show(this, ex.Message, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
@@ -1611,7 +1603,7 @@ namespace WinParted.UI
 
                     var item = new ListViewItem(idx++.ToString());
                     item.SubItems.Add(diskTag);
-                    item.SubItems.Add(op.Summary);
+                    item.SubItems.Add(op.Summary + (op.CoalescedSkipDataMove ? " [Coalesced]" : ""));
                     item.SubItems.Add(op.DetailDescription);
                     item.SubItems.Add(op.RiskLevel);
                     item.Tag = op;
@@ -1626,10 +1618,6 @@ namespace WinParted.UI
             UpdateActionStates();
         }
 
-        /// <summary>
-        /// Validates and queues a <see cref="PendingOperation"/> in <see cref="OperationQueueManager"/>,
-        /// updating the simulated ribbon and partition table without mutating disk bytes yet.
-        /// </summary>
         private bool TryEnqueue(PendingOperation op)
         {
             try
@@ -1650,13 +1638,16 @@ namespace WinParted.UI
         {
             var sel = GetSelectedPartition();
             if (_currentPreviewDisk == null || sel == null || !sel.IsUnallocated) return;
+            if (_currentPreviewDisk.IsVolumeManagerLocked)
+            {
+                MessageBox.Show(this, "Blocked: " + _currentPreviewDisk.VolumeManagerLockReason, "Volume Manager Locked", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             if (_currentPreviewDisk.PartitionStyle == PartitionTableStyle.RAW)
             {
                 MessageBox.Show(this,
                     "This disk is currently uninitialized (RAW).\n\nUse Device -> Create Partition Table... to create an MBR or GPT partition table first.",
-                    "Partition Table Required",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Warning);
+                    "Partition Table Required", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
@@ -1671,6 +1662,7 @@ namespace WinParted.UI
                         Type = OperationType.CreatePartition,
                         TargetDiskNumber = _currentPreviewDisk.DiskNumber,
                         TargetDiskPath = _currentPreviewDisk.DevicePath,
+                        TargetFingerprint = _currentPreviewDisk.GetFingerprint(),
                         StartOffset = dlg.ResultStartOffset,
                         Length = dlg.ResultLengthBytes,
                         NewFileSystem = dlg.ResultFileSystem,
@@ -1679,11 +1671,14 @@ namespace WinParted.UI
                         NewGptTypeGuid = isGpt ? GptPartitionTypeGuids.ForFileSystem(dlg.ResultFileSystem) : Guid.Empty,
                         NewMbrType = !isGpt ? mbrType : (byte)0,
                         NewMbrBoot = !isGpt && dlg.ResultMbrBoot,
-                        Summary = string.Format("Create {0} partition ({1}) on {2}",
-                            FileSystemColors.GetDisplayName(dlg.ResultFileSystem), ByteFormatter.FormatBytes(dlg.ResultLengthBytes),
+                        CreateAsLogical = !isGpt && dlg.ResultCreateAsLogical,
+                        Summary = string.Format("Create {0}{1} partition ({2}) on {3}",
+                            dlg.ResultCreateAsLogical ? "logical " : "",
+                            FileSystemColors.GetDisplayName(dlg.ResultFileSystem),
+                            ByteFormatter.FormatBytes(dlg.ResultLengthBytes),
                             _currentPreviewDisk.IsVirtualImage ? "Virtual Disk" : "Disk " + _currentPreviewDisk.DiskNumber),
                         DetailDescription = string.Format("{0}, Start 0x{1:X}, Length {2}, Label '{3}'",
-                            isGpt ? "GPT" : string.Format("MBR 0x{0:X2}{1}", mbrType, dlg.ResultMbrBoot ? " (active)" : ""),
+                            isGpt ? "GPT" : string.Format("MBR 0x{0:X2}{1}", mbrType, dlg.ResultCreateAsLogical ? " (logical EBR)" : (dlg.ResultMbrBoot ? " (active)" : "")),
                             dlg.ResultStartOffset, ByteFormatter.FormatBytes(dlg.ResultLengthBytes), dlg.ResultLabel),
                         RiskLevel = _currentPreviewDisk.IsVirtualImage ? "Safe (Img)" : "Medium"
                     });
@@ -1695,22 +1690,19 @@ namespace WinParted.UI
         {
             var sel = GetSelectedPartition();
             if (_currentPreviewDisk == null || sel == null || sel.IsUnallocated) return;
-            if (sel.IsSystemOrBoot && _currentPreviewDisk.IsSystemDisk && !_currentPreviewDisk.IsVirtualImage)
-            {
-                MessageBox.Show(this, "Cannot delete a partition required by the running Windows OS on the boot disk.", "Safety Guardrail", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
 
             TryEnqueue(new PendingOperation
             {
                 Type = OperationType.DeletePartition,
                 TargetDiskNumber = _currentPreviewDisk.DiskNumber,
                 TargetDiskPath = _currentPreviewDisk.DevicePath,
+                TargetFingerprint = _currentPreviewDisk.GetFingerprint(),
+                TargetPartitionInstanceId = sel.EnsureInstanceId(_currentPreviewDisk.MbrSignature),
                 TargetPartitionNumber = sel.PartitionNumber,
                 OriginalStartOffset = sel.StartingOffset,
                 OriginalLength = sel.PartitionLength,
                 Summary = string.Format("Delete {0} ({1}, {2})", sel.ShortDeviceName, FileSystemColors.GetDisplayName(sel.FileSystem), ByteFormatter.FormatBytes(sel.PartitionLength)),
-                DetailDescription = string.Format("Offset 0x{0:X}, Size {1}", sel.StartingOffset, ByteFormatter.FormatBytes(sel.PartitionLength)),
+                DetailDescription = string.Format("Exact Offset 0x{0:X}, Size {1}", sel.StartingOffset, ByteFormatter.FormatBytes(sel.PartitionLength)),
                 RiskLevel = _currentPreviewDisk.IsVirtualImage ? "Safe (Img)" : "High"
             });
         }
@@ -1719,18 +1711,26 @@ namespace WinParted.UI
         {
             var sel = GetSelectedPartition();
             if (_currentPreviewDisk == null || sel == null || sel.IsUnallocated) return;
-            if (sel.IsSystemOrBoot && _currentPreviewDisk.IsSystemDisk && !_currentPreviewDisk.IsVirtualImage)
+
+            // Pre-query Windows VDS unmovable-cluster shrink bounds on live NTFS/ReFS/BitLocker volumes!
+            if (!_currentPreviewDisk.IsVirtualImage && Win32DiskInterop.IsAdministrator() &&
+                (sel.FileSystem == FileSystemType.NTFS || sel.FileSystem == FileSystemType.WindowsRecovery ||
+                 sel.FileSystem == FileSystemType.ReFS || (sel.IsBitLockerEncrypted && sel.IsBitLockerUnlocked)))
             {
-                MessageBox.Show(this, "Safety Guardrail: Cannot resize or move an active Windows OS boot partition.", "Safety Guardrail", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
+                Cursor = Cursors.WaitCursor;
+                try { Win32DiskInterop.PopulateVdsShrinkBounds(_currentPreviewDisk, sel); }
+                finally { Cursor = Cursors.Default; }
             }
 
             var layout = _currentPreviewDisk.GetFullLayoutWithUnallocated();
             int idx = layout.FindIndex(p => p.StartingOffset == sel.StartingOffset && p.PartitionLength == sel.PartitionLength);
             long spanStart = sel.StartingOffset;
             long spanEnd = sel.EndOffset;
-            if (idx > 0 && layout[idx - 1].IsUnallocated) spanStart = layout[idx - 1].StartingOffset;
-            if (idx >= 0 && idx + 1 < layout.Count && layout[idx + 1].IsUnallocated) spanEnd = layout[idx + 1].EndOffset;
+            bool lockStartOffset = !_currentPreviewDisk.IsVirtualImage && _currentPreviewDisk.IsSystemDisk && sel.IsSystemOrBoot;
+            if (!lockStartOffset && idx > 0 && layout[idx - 1].IsUnallocated)
+                spanStart = layout[idx - 1].StartingOffset;
+            if (idx >= 0 && idx + 1 < layout.Count && layout[idx + 1].IsUnallocated)
+                spanEnd = layout[idx + 1].EndOffset;
 
             using (var dlg = new CreateOrResizePartitionDialog(_currentPreviewDisk, sel, spanStart, spanEnd - spanStart, false))
             {
@@ -1744,15 +1744,52 @@ namespace WinParted.UI
                         Type = OperationType.ResizeMovePartition,
                         TargetDiskNumber = _currentPreviewDisk.DiskNumber,
                         TargetDiskPath = _currentPreviewDisk.DevicePath,
+                        TargetFingerprint = _currentPreviewDisk.GetFingerprint(),
+                        TargetPartitionInstanceId = sel.EnsureInstanceId(_currentPreviewDisk.MbrSignature),
                         TargetPartitionNumber = sel.PartitionNumber,
                         OriginalStartOffset = sel.StartingOffset,
                         OriginalLength = sel.PartitionLength,
                         StartOffset = dlg.ResultStartOffset,
                         Length = dlg.ResultLengthBytes,
                         Summary = string.Format("Resize/Move {0} from {1} to {2}", sel.ShortDeviceName, ByteFormatter.FormatBytes(sel.PartitionLength), ByteFormatter.FormatBytes(dlg.ResultLengthBytes)),
-                        DetailDescription = string.Format("New Start 0x{0:X}, New Size {1}", dlg.ResultStartOffset, ByteFormatter.FormatBytes(dlg.ResultLengthBytes)),
+                        DetailDescription = string.Format("Start 0x{0:X} -> 0x{1:X}, Size {2}", sel.StartingOffset, dlg.ResultStartOffset, ByteFormatter.FormatBytes(dlg.ResultLengthBytes)),
                         RiskLevel = _currentPreviewDisk.IsVirtualImage ? "Safe (Img)" : "High"
                     });
+                }
+            }
+        }
+
+        private void QueueCheckPartition()
+        {
+            var sel = GetSelectedPartition();
+            if (_currentPreviewDisk == null || sel == null || sel.IsUnallocated) return;
+
+            using (var dlg = new CheckPartitionDialog(_currentPreviewDisk, sel))
+            {
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    int beforeCount = _queueManager.PendingCount;
+                    TryEnqueue(new PendingOperation
+                    {
+                        Type = OperationType.CheckPartition,
+                        TargetDiskNumber = _currentPreviewDisk.DiskNumber,
+                        TargetDiskPath = _currentPreviewDisk.DevicePath,
+                        TargetFingerprint = _currentPreviewDisk.GetFingerprint(),
+                        TargetPartitionInstanceId = sel.EnsureInstanceId(_currentPreviewDisk.MbrSignature),
+                        TargetPartitionNumber = sel.PartitionNumber,
+                        OriginalStartOffset = sel.StartingOffset,
+                        OriginalLength = sel.PartitionLength,
+                        CheckRepairErrors = dlg.RepairErrors,
+                        Summary = string.Format("{0} {1} ({2})",
+                            dlg.RepairErrors ? "Check & Repair" : "Verify Integrity of",
+                            sel.ShortDeviceName,
+                            FileSystemColors.GetDisplayName(sel.FileSystem)),
+                        DetailDescription = dlg.RepairErrors ? "Native Windows chkdsk /F /X" : "Strict read-only structural & checksum verification",
+                        RiskLevel = dlg.RepairErrors ? "Medium" : "Safe (RO)"
+                    });
+
+                    if (dlg.ExecuteImmediately && _queueManager.PendingCount > beforeCount)
+                        ApplyOperationsInternal(true);
                 }
             }
         }
@@ -1761,21 +1798,16 @@ namespace WinParted.UI
         {
             var sel = GetSelectedPartition();
             if (_currentPreviewDisk == null || sel == null || sel.IsUnallocated) return;
-            if (sel.IsSystemOrBoot && _currentPreviewDisk.IsSystemDisk && !_currentPreviewDisk.IsVirtualImage)
-            {
-                MessageBox.Show(this, "Safety Guardrail: Cannot format an active Windows OS boot partition.", "Safety Guardrail", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
 
             bool isGpt = _currentPreviewDisk.PartitionStyle == PartitionTableStyle.GPT;
-            Rectangle wa = Screen.FromControl(this).WorkingArea;
-            int maxW = Math.Max(460, (int)(wa.Width * 0.92));
-            int maxH = Math.Max(300, (int)(wa.Height * 0.92));
+            bool isUnattachedImg = _currentPreviewDisk.IsVirtualImage && !_currentPreviewDisk.IsLoopbackAttachedVhd;
+            var allowedFs = FileSystemCapabilities.GetFormattableFileSystems(isUnattachedImg, _currentPreviewDisk.PartitionStyle);
+            if (allowedFs.Count == 0) return;
 
             using (var dlg = new Form
             {
                 Text = string.Format("Format Partition — {0} ({1})", sel.ShortDeviceName, _currentPreviewDisk.PartitionStyle),
-                Size = new Size(Math.Min(560, maxW), Math.Min(360, maxH)),
+                Size = new Size(560, 360),
                 FormBorderStyle = FormBorderStyle.FixedDialog,
                 StartPosition = FormStartPosition.CenterParent,
                 MaximizeBox = false,
@@ -1786,14 +1818,7 @@ namespace WinParted.UI
                 var root = new Panel { Dock = DockStyle.Fill, Padding = new Padding(ThemeManager.F21) };
                 dlg.Controls.Add(root);
 
-                var btnFlow = new FlowLayoutPanel
-                {
-                    Dock = DockStyle.Bottom,
-                    Height = ThemeManager.F55,
-                    WrapContents = false,
-                    FlowDirection = FlowDirection.RightToLeft,
-                    Padding = new Padding(0, ThemeManager.F8, 0, ThemeManager.F8)
-                };
+                var btnFlow = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = ThemeManager.F55, WrapContents = false, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, ThemeManager.F8, 0, ThemeManager.F8) };
                 var btnCancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Size = new Size(ThemeManager.F89, ThemeManager.F34), Margin = new Padding(ThemeManager.F8, 0, 0, 0) };
                 var btnOk = new Button { Text = "Queue Format", DialogResult = DialogResult.OK, Size = new Size(110, ThemeManager.F34), Margin = new Padding(ThemeManager.F8, 0, 0, 0), Tag = "TonalButton" };
                 var btnFormatNow = new Button { Text = "Format Now", DialogResult = DialogResult.OK, Size = new Size(110, ThemeManager.F34), Margin = new Padding(0), Tag = "PrimaryButton" };
@@ -1807,36 +1832,18 @@ namespace WinParted.UI
                 var tbl = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 4 };
                 tbl.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
                 tbl.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-                tbl.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-                tbl.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-                tbl.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-                tbl.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                for (int r = 0; r < 4; r++) tbl.RowStyles.Add(new RowStyle(SizeType.AutoSize));
                 root.Controls.Add(tbl);
                 root.Controls.Add(btnFlow);
 
                 tbl.Controls.Add(new Label { Text = "Partition table:", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 7, 12, 6) }, 0, 0);
-                var lblTableType = new Label
-                {
-                    Text = _currentPreviewDisk.PartitionStyle + ": " + RawDiskEngine.DescribePartitionType(_currentPreviewDisk.PartitionStyle, sel.FileSystem),
-                    AutoSize = true,
-                    MaximumSize = new Size(340, 0),
-                    Anchor = AnchorStyles.Left,
-                    Margin = new Padding(0, 7, 0, 6)
-                };
+                var lblTableType = new Label { AutoSize = true, MaximumSize = new Size(340, 0), Anchor = AnchorStyles.Left, Margin = new Padding(0, 7, 0, 6) };
                 tbl.Controls.Add(lblTableType, 1, 0);
 
                 tbl.Controls.Add(new Label { Text = "File system:", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 9, 12, 8) }, 0, 1);
                 var cmbFs = new ComboBox { Anchor = AnchorStyles.Left | AnchorStyles.Right, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(0, 6, 0, 8) };
-                cmbFs.Items.AddRange(new object[]
-                {
-                    FileSystemType.NTFS, FileSystemType.FAT32, FileSystemType.FAT16, FileSystemType.exFAT, FileSystemType.ReFS,
-                    FileSystemType.Ext4, FileSystemType.Ext3, FileSystemType.Ext2, FileSystemType.Btrfs, FileSystemType.XFS,
-                    FileSystemType.F2FS, FileSystemType.ZFS, FileSystemType.SquashFS, FileSystemType.ISO9660, FileSystemType.UDF,
-                    FileSystemType.LinuxSwap, FileSystemType.LVM2, FileSystemType.APFS, FileSystemType.HFSPlus, FileSystemType.HFS,
-                    FileSystemType.RAW
-                });
-                cmbFs.SelectedItem = cmbFs.Items.Contains(sel.FileSystem) ? (object)sel.FileSystem : FileSystemType.NTFS;
-                if (cmbFs.SelectedIndex < 0) cmbFs.SelectedIndex = 0;
+                foreach (var fs in allowedFs) cmbFs.Items.Add(fs);
+                cmbFs.SelectedItem = cmbFs.Items.Contains(sel.FileSystem) ? (object)sel.FileSystem : cmbFs.Items[0];
                 tbl.Controls.Add(cmbFs, 1, 1);
 
                 tbl.Controls.Add(new Label { Text = "Volume label:", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 9, 12, 8) }, 0, 2);
@@ -1844,24 +1851,17 @@ namespace WinParted.UI
                 tbl.Controls.Add(txtLbl, 1, 2);
 
                 tbl.Controls.Add(new Label { Text = "Format note:", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 7, 12, 6) }, 0, 3);
-                FileSystemType curFsInit = cmbFs.SelectedItem is FileSystemType ? (FileSystemType)cmbFs.SelectedItem : FileSystemType.NTFS;
-                lblTableType.Text = _currentPreviewDisk.PartitionStyle + ": " + RawDiskEngine.DescribePartitionType(_currentPreviewDisk.PartitionStyle, curFsInit);
-                var lblFormatNote = new Label
-                {
-                    Text = RawDiskEngine.GetFormatSupportNote(curFsInit),
-                    AutoSize = true,
-                    MaximumSize = new Size(340, 0),
-                    Anchor = AnchorStyles.Left,
-                    Margin = new Padding(0, 7, 0, 6)
-                };
+                FileSystemType curFsInit = (FileSystemType)cmbFs.SelectedItem;
+                lblTableType.Text = _currentPreviewDisk.PartitionStyle + ": " + RawDiskEngine.DescribePartitionType(_currentPreviewDisk.PartitionStyle, curFsInit, sel.IsLogical);
+                var lblFormatNote = new Label { Text = RawDiskEngine.GetFormatSupportNote(curFsInit), AutoSize = true, MaximumSize = new Size(340, 0), Anchor = AnchorStyles.Left, Margin = new Padding(0, 7, 0, 6) };
                 tbl.Controls.Add(lblFormatNote, 1, 3);
 
-                cmbFs.SelectedIndexChanged += (s, e) =>
+                cmbFs.SelectedIndexChanged += delegate
                 {
                     if (cmbFs.SelectedItem is FileSystemType)
                     {
                         FileSystemType chosen = (FileSystemType)cmbFs.SelectedItem;
-                        lblTableType.Text = _currentPreviewDisk.PartitionStyle + ": " + RawDiskEngine.DescribePartitionType(_currentPreviewDisk.PartitionStyle, chosen);
+                        lblTableType.Text = _currentPreviewDisk.PartitionStyle + ": " + RawDiskEngine.DescribePartitionType(_currentPreviewDisk.PartitionStyle, chosen, sel.IsLogical);
                         lblFormatNote.Text = RawDiskEngine.GetFormatSupportNote(chosen);
                     }
                 };
@@ -1869,7 +1869,6 @@ namespace WinParted.UI
                 dlg.AcceptButton = btnOk;
                 dlg.CancelButton = btnCancel;
                 ThemeManager.ApplyTheme(dlg);
-                btnFlow.Height = Math.Max(ThemeManager.F55, btnOk.Height + 18);
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
                     var fs = (FileSystemType)cmbFs.SelectedItem;
@@ -1879,6 +1878,8 @@ namespace WinParted.UI
                         Type = OperationType.FormatPartition,
                         TargetDiskNumber = _currentPreviewDisk.DiskNumber,
                         TargetDiskPath = _currentPreviewDisk.DevicePath,
+                        TargetFingerprint = _currentPreviewDisk.GetFingerprint(),
+                        TargetPartitionInstanceId = sel.EnsureInstanceId(_currentPreviewDisk.MbrSignature),
                         TargetPartitionNumber = sel.PartitionNumber,
                         OriginalStartOffset = sel.StartingOffset,
                         OriginalLength = sel.PartitionLength,
@@ -1887,7 +1888,7 @@ namespace WinParted.UI
                         NewGptTypeGuid = isGpt ? GptPartitionTypeGuids.ForFileSystem(fs) : Guid.Empty,
                         NewMbrType = !isGpt ? RawDiskEngine.GetDefaultMbrType(fs) : (byte)0,
                         Summary = string.Format("Format {0} as {1}", sel.ShortDeviceName, FileSystemColors.GetDisplayName(fs)),
-                        DetailDescription = string.Format("{0}, Label: '{1}'", RawDiskEngine.DescribePartitionType(_currentPreviewDisk.PartitionStyle, fs), txtLbl.Text.Trim()),
+                        DetailDescription = string.Format("{0}, Label: '{1}'", RawDiskEngine.DescribePartitionType(_currentPreviewDisk.PartitionStyle, fs, sel.IsLogical), txtLbl.Text.Trim()),
                         RiskLevel = _currentPreviewDisk.IsVirtualImage ? "Safe (Img)" : "High"
                     });
 
@@ -1907,11 +1908,6 @@ namespace WinParted.UI
         {
             var sel = GetSelectedPartition();
             if (_currentPreviewDisk == null || sel == null || sel.IsUnallocated) return;
-            if (sel.IsSystemOrBoot && _currentPreviewDisk.IsSystemDisk && !_currentPreviewDisk.IsVirtualImage)
-            {
-                MessageBox.Show(this, "Safety Guardrail: Cannot format an active Windows OS boot partition.", "Safety Guardrail", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
 
             bool isGpt = _currentPreviewDisk.PartitionStyle == PartitionTableStyle.GPT;
             string label = sel.Label ?? string.Empty;
@@ -1920,6 +1916,8 @@ namespace WinParted.UI
                 Type = OperationType.FormatPartition,
                 TargetDiskNumber = _currentPreviewDisk.DiskNumber,
                 TargetDiskPath = _currentPreviewDisk.DevicePath,
+                TargetFingerprint = _currentPreviewDisk.GetFingerprint(),
+                TargetPartitionInstanceId = sel.EnsureInstanceId(_currentPreviewDisk.MbrSignature),
                 TargetPartitionNumber = sel.PartitionNumber,
                 OriginalStartOffset = sel.StartingOffset,
                 OriginalLength = sel.PartitionLength,
@@ -1928,7 +1926,7 @@ namespace WinParted.UI
                 NewGptTypeGuid = isGpt ? GptPartitionTypeGuids.ForFileSystem(fs) : Guid.Empty,
                 NewMbrType = !isGpt ? RawDiskEngine.GetDefaultMbrType(fs) : (byte)0,
                 Summary = string.Format("Format {0} as {1}", sel.ShortDeviceName, FileSystemColors.GetDisplayName(fs)),
-                DetailDescription = string.Format("{0}, Label: '{1}'", RawDiskEngine.DescribePartitionType(_currentPreviewDisk.PartitionStyle, fs), label),
+                DetailDescription = string.Format("{0}, Label: '{1}'", RawDiskEngine.DescribePartitionType(_currentPreviewDisk.PartitionStyle, fs, sel.IsLogical), label),
                 RiskLevel = _currentPreviewDisk.IsVirtualImage ? "Safe (Img)" : "High"
             });
         }
@@ -1939,10 +1937,22 @@ namespace WinParted.UI
             if (_currentPreviewDisk == null || sel == null || sel.IsUnallocated) return;
 
             bool isGpt = _currentPreviewDisk.PartitionStyle == PartitionTableStyle.GPT;
+            string capReason;
+            bool canLabelFs = FileSystemCapabilities.CanRelabelInPlace(
+                sel.FileSystem,
+                _currentPreviewDisk.IsVirtualImage && !_currentPreviewDisk.IsLoopbackAttachedVhd,
+                out capReason);
+
+            if (!canLabelFs && !isGpt)
+            {
+                MessageBox.Show(this, capReason, "Relabel Not Supported", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
             using (var dlg = new Form
             {
                 Text = string.Format("Label Partition — {0} ({1})", sel.ShortDeviceName, _currentPreviewDisk.PartitionStyle),
-                Size = new Size(440, 268),
+                Size = new Size(460, 276),
                 FormBorderStyle = FormBorderStyle.FixedDialog,
                 StartPosition = FormStartPosition.CenterParent,
                 MaximizeBox = false,
@@ -1968,7 +1978,7 @@ namespace WinParted.UI
                 root.Controls.Add(btnFlow);
 
                 tbl.Controls.Add(new Label { Text = "Volume Label:", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 9, 12, 8) }, 0, 0);
-                var txtLbl = new TextBox { Anchor = AnchorStyles.Left | AnchorStyles.Right, Text = sel.Label, Margin = new Padding(0, 6, 0, 8) };
+                var txtLbl = new TextBox { Anchor = AnchorStyles.Left | AnchorStyles.Right, Text = sel.Label, Enabled = canLabelFs, Margin = new Padding(0, 6, 0, 8) };
                 tbl.Controls.Add(txtLbl, 1, 0);
 
                 TextBox txtName = null;
@@ -1978,11 +1988,6 @@ namespace WinParted.UI
                     txtName = new TextBox { Anchor = AnchorStyles.Left | AnchorStyles.Right, Text = sel.PartitionName, Margin = new Padding(0, 6, 0, 8) };
                     tbl.Controls.Add(txtName, 1, 1);
                 }
-                else
-                {
-                    tbl.Controls.Add(new Label { Text = "Partition Table:", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 9, 12, 8) }, 0, 1);
-                    tbl.Controls.Add(new Label { Text = "MBR (uses Volume Label only)", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 9, 0, 8) }, 1, 1);
-                }
 
                 dlg.AcceptButton = btnOk;
                 dlg.CancelButton = btnCancel;
@@ -1990,17 +1995,20 @@ namespace WinParted.UI
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
                     string partNameVal = (isGpt && txtName != null) ? txtName.Text.Trim() : string.Empty;
+                    string volLblVal = canLabelFs ? txtLbl.Text.Trim() : sel.Label;
                     TryEnqueue(new PendingOperation
                     {
                         Type = OperationType.ChangeLabel,
                         TargetDiskNumber = _currentPreviewDisk.DiskNumber,
                         TargetDiskPath = _currentPreviewDisk.DevicePath,
+                        TargetFingerprint = _currentPreviewDisk.GetFingerprint(),
+                        TargetPartitionInstanceId = sel.EnsureInstanceId(_currentPreviewDisk.MbrSignature),
                         TargetPartitionNumber = sel.PartitionNumber,
                         OriginalStartOffset = sel.StartingOffset,
                         OriginalLength = sel.PartitionLength,
-                        NewLabel = txtLbl.Text.Trim(),
+                        NewLabel = volLblVal,
                         NewPartitionName = partNameVal,
-                        Summary = string.Format("Set label of {0} to '{1}'", sel.ShortDeviceName, txtLbl.Text.Trim()),
+                        Summary = string.Format("Set label/name of {0} to '{1}'", sel.ShortDeviceName, canLabelFs ? volLblVal : partNameVal),
                         DetailDescription = isGpt ? ("GPT Name: " + partNameVal) : "MBR Volume Label",
                         RiskLevel = "Low"
                     });
@@ -2023,6 +2031,8 @@ namespace WinParted.UI
                         Type = OperationType.ChangeFlags,
                         TargetDiskNumber = _currentPreviewDisk.DiskNumber,
                         TargetDiskPath = _currentPreviewDisk.DevicePath,
+                        TargetFingerprint = _currentPreviewDisk.GetFingerprint(),
+                        TargetPartitionInstanceId = sel.EnsureInstanceId(_currentPreviewDisk.MbrSignature),
                         TargetPartitionNumber = sel.PartitionNumber,
                         OriginalStartOffset = sel.StartingOffset,
                         OriginalLength = sel.PartitionLength,
@@ -2044,11 +2054,6 @@ namespace WinParted.UI
         {
             var sel = GetSelectedPartition();
             if (_currentPreviewDisk == null || sel == null || sel.IsUnallocated) return;
-            if (sel.IsSystemOrBoot && _currentPreviewDisk.IsSystemDisk && !_currentPreviewDisk.IsVirtualImage)
-            {
-                MessageBox.Show(this, "Safety Guardrail: Cannot wipe an active Windows OS boot partition.", "Safety Guardrail", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
 
             using (var dlg = new WipePartitionDialog(sel))
             {
@@ -2060,6 +2065,8 @@ namespace WinParted.UI
                         Type = OperationType.WipePartition,
                         TargetDiskNumber = _currentPreviewDisk.DiskNumber,
                         TargetDiskPath = _currentPreviewDisk.DevicePath,
+                        TargetFingerprint = _currentPreviewDisk.GetFingerprint(),
+                        TargetPartitionInstanceId = sel.EnsureInstanceId(_currentPreviewDisk.MbrSignature),
                         TargetPartitionNumber = sel.PartitionNumber,
                         OriginalStartOffset = sel.StartingOffset,
                         OriginalLength = sel.PartitionLength,
@@ -2085,11 +2092,19 @@ namespace WinParted.UI
         {
             var sel = GetSelectedPartition();
             if (_currentPreviewDisk == null || sel == null || sel.IsUnallocated) return;
+
+            string capErr;
+            if (!FileSystemCapabilities.CanMoveOrClone(sel.FileSystem, sel.IsBitLockerEncrypted, out capErr))
+            {
+                MessageBox.Show(this, capErr, "Clone Blocked", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
             _clipboardPartition = sel.Clone();
             _clipboardSourceDiskNumber = _currentPreviewDisk.DiskNumber;
             _clipboardSourceDiskPath = _currentPreviewDisk.DevicePath;
             UpdateActionStates();
-            _lblStatus.Text = string.Format("Copied {0} ({1}) from Disk {2} to WinParted clipboard. Select Unallocated space and click Paste.", sel.ShortDeviceName, ByteFormatter.FormatBytes(sel.PartitionLength), _clipboardSourceDiskNumber);
+            _lblStatus.Text = string.Format("Copied {0} ({1}) from Disk {2} to clipboard. Select Unallocated space and click Paste.", sel.ShortDeviceName, ByteFormatter.FormatBytes(sel.PartitionLength), _clipboardSourceDiskNumber);
         }
 
         private void PastePartitionToUnallocated()
@@ -2112,13 +2127,16 @@ namespace WinParted.UI
             byte cloneMbrType = _clipboardPartition.MbrPartitionType != 0
                 ? _clipboardPartition.MbrPartitionType
                 : RawDiskEngine.GetDefaultMbrType(_clipboardPartition.FileSystem);
+
             TryEnqueue(new PendingOperation
             {
                 Type = OperationType.CopyPartition,
                 TargetDiskNumber = _currentPreviewDisk.DiskNumber,
                 TargetDiskPath = _currentPreviewDisk.DevicePath,
+                TargetFingerprint = _currentPreviewDisk.GetFingerprint(),
                 SourceDiskNumber = _clipboardSourceDiskNumber,
                 SourceDiskPath = _clipboardSourceDiskPath,
+                SourcePartitionInstanceId = _clipboardPartition.PartitionInstanceId,
                 SourceStartOffset = _clipboardPartition.StartingOffset,
                 SourceLength = _clipboardPartition.PartitionLength,
                 StartOffset = alignedStart,
@@ -2128,8 +2146,9 @@ namespace WinParted.UI
                 NewPartitionName = isGpt ? _clipboardPartition.PartitionName : string.Empty,
                 NewGptTypeGuid = isGpt ? _clipboardPartition.GptTypeGuid : Guid.Empty,
                 NewMbrType = !isGpt ? cloneMbrType : (byte)0,
-                NewMbrBoot = !isGpt && _clipboardPartition.MbrBootable,
-                Summary = string.Format("Paste/Clone {0} ({1}) into unallocated space", _clipboardPartition.ShortDeviceName, ByteFormatter.FormatBytes(_clipboardPartition.PartitionLength)),
+                NewMbrBoot = false,
+                RandomizeCloneUuid = true,
+                Summary = string.Format("Clone {0} ({1}) into unallocated space (new UUID)", _clipboardPartition.ShortDeviceName, ByteFormatter.FormatBytes(_clipboardPartition.PartitionLength)),
                 DetailDescription = string.Format("Source Disk #{0} -> Destination Offset 0x{1:X}", _clipboardSourceDiskNumber, alignedStart),
                 RiskLevel = _currentPreviewDisk.IsVirtualImage ? "Safe (Img)" : "Medium"
             });
@@ -2140,7 +2159,7 @@ namespace WinParted.UI
             if (_currentPreviewDisk == null) return;
             if (_currentPreviewDisk.IsSystemDisk && !_currentPreviewDisk.IsVirtualImage)
             {
-                MessageBox.Show(this, "Safety Guardrail: Cannot erase partition table on the active Windows boot disk.", "Blocked", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "Safety Guardrail: Cannot erase partition table on a disk hosting active Windows OS/boot/pagefile volumes.", "Blocked", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
@@ -2153,9 +2172,10 @@ namespace WinParted.UI
                     Type = OperationType.CreatePartitionTable,
                     TargetDiskNumber = _currentPreviewDisk.DiskNumber,
                     TargetDiskPath = _currentPreviewDisk.DevicePath,
+                    TargetFingerprint = _currentPreviewDisk.GetFingerprint(),
                     NewTableStyle = style,
                     Summary = string.Format("Create new {0} partition table on {1}", style, _currentPreviewDisk.IsVirtualImage ? "Virtual Disk" : "Disk " + _currentPreviewDisk.DiskNumber),
-                    DetailDescription = "Initializes protective MBR + GPT or classic MBR header",
+                    DetailDescription = "Initializes protective MBR + 4Kn-aware GPT or MBR header",
                     RiskLevel = _currentPreviewDisk.IsVirtualImage ? "Safe (Img)" : "Critical"
                 });
             }
@@ -2193,6 +2213,7 @@ namespace WinParted.UI
                         Type = OperationType.RestorePartitionTable,
                         TargetDiskNumber = _currentPreviewDisk.DiskNumber,
                         TargetDiskPath = _currentPreviewDisk.DevicePath,
+                        TargetFingerprint = _currentPreviewDisk.GetFingerprint(),
                         BackupFilePath = ofd.FileName,
                         Summary = "Restore Partition Table from " + Path.GetFileName(ofd.FileName),
                         DetailDescription = ofd.FileName,
@@ -2204,8 +2225,32 @@ namespace WinParted.UI
 
         private void UndoOperation()
         {
-            if (_queueManager.UndoLast())
+            if (_queueManager.PendingCount == 0) return;
+
+            PendingOperation targetOp;
+            List<PendingOperation> dependents;
+            if (_queueManager.CanUndoWithoutCascade(null, out targetOp, out dependents))
             {
+                if (_queueManager.UndoLast())
+                {
+                    OnDriveSelected();
+                    RefreshOperationsList();
+                }
+                return;
+            }
+
+            if (targetOp == null) return;
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine(string.Format("Cannot undo '{0}' alone because {1} subsequent operation(s) depend on its resulting disk layout:", targetOp.Summary, dependents.Count));
+            sb.AppendLine();
+            for (int i = 0; i < dependents.Count; i++)
+                sb.AppendLine("  • " + dependents[i].Summary);
+            sb.AppendLine();
+            sb.Append("Undo this operation AND remove all dependent operations?");
+
+            if (MessageBox.Show(this, sb.ToString(), "Dependent Operations Detected", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
+            {
+                _queueManager.UndoWithCascade(null);
                 OnDriveSelected();
                 RefreshOperationsList();
             }
@@ -2218,9 +2263,6 @@ namespace WinParted.UI
             RefreshOperationsList();
         }
 
-        /// <summary>
-        /// Prompts for confirmation and commits all pending operations to virtual images or live disks.
-        /// </summary>
         private void ApplyOperations()
         {
             ApplyOperationsInternal(false);
@@ -2231,25 +2273,32 @@ namespace WinParted.UI
             if (_queueManager.PendingCount == 0) return;
 
             if (!skipConfirmPrompt && MessageBox.Show(this,
-                string.Format("Are you sure you want to apply {0} pending operation(s)?\nEditing partitions can cause data loss if interrupted.", _queueManager.PendingCount),
+                string.Format("Are you sure you want to apply {0} pending operation(s)?\nEnsure backups exist before modifying physical partitions.", _queueManager.PendingCount),
                 "Apply Pending Operations", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
                 return;
 
-            using (var dlg = new ApplyOperationsProgressDialog(_queueManager))
+            _isApplyingModal = true;
+            try
             {
-                dlg.ShowDialog(this);
-                RefreshAllDisks();
+                using (var dlg = new ApplyOperationsProgressDialog(_queueManager))
+                {
+                    dlg.ShowDialog(this);
+                    RefreshAllDisks();
 
-                if (dlg.ExecutionError != null)
-                {
-                    _lblStatus.Text = "Operation failed: " + dlg.ExecutionError.Message;
-                    MessageBox.Show(this, "Operation failed:\n" + dlg.ExecutionError.Message, "Apply Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    if (dlg.ExecutionError != null)
+                    {
+                        _lblStatus.Text = "Operation failed: " + dlg.ExecutionError.Message;
+                        MessageBox.Show(this, "Operation failed:\n" + dlg.ExecutionError.Message, "Apply Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                    else if (dlg.AppliedResults != null && dlg.AppliedResults.Count > 0)
+                    {
+                        _lblStatus.Text = string.Format("Completed {0} log step(s).", dlg.AppliedResults.Count);
+                    }
                 }
-                else if (dlg.AppliedResults != null && dlg.AppliedResults.Count > 0)
-                {
-                    _lblStatus.Text = string.Format("Applied and verified {0} operation{1}.",
-                        dlg.AppliedResults.Count, dlg.AppliedResults.Count == 1 ? "" : "s");
-                }
+            }
+            finally
+            {
+                _isApplyingModal = false;
             }
         }
 
@@ -2297,7 +2346,7 @@ namespace WinParted.UI
             using (var dlg = new Form
             {
                 Text = "Stress & Data-Safety Test Suite — Running...",
-                Size = new Size(Math.Min(840, maxW), Math.Min(560, maxH)),
+                Size = new Size(Math.Min(860, maxW), Math.Min(580, maxH)),
                 MinimumSize = new Size(Math.Min(560, maxW), Math.Min(380, maxH)),
                 StartPosition = FormStartPosition.CenterParent,
                 Font = new Font("Segoe UI", 9f)
@@ -2310,7 +2359,7 @@ namespace WinParted.UI
                 {
                     Dock = DockStyle.Top,
                     Height = 28,
-                    Text = "Running stress & data-safety test suites in background...",
+                    Text = "Running hardened engine & WAL crash-recovery test suites in background...",
                     Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
                     TextAlign = ContentAlignment.MiddleLeft,
                     UseMnemonic = false
@@ -2351,7 +2400,6 @@ namespace WinParted.UI
                 root.Controls.Add(lblHeader);
                 root.Controls.Add(bottomFlow);
                 dlg.AcceptButton = btnClose;
-                dlg.CancelButton = btnClose;
                 ThemeManager.ApplyTheme(dlg);
                 bottomFlow.Height = Math.Max(ThemeManager.F55, btnClose.Height + 18);
                 bottomFlow.PerformLayout();
@@ -2363,7 +2411,7 @@ namespace WinParted.UI
                 bool ok = false;
 
                 var timer = new System.Windows.Forms.Timer { Interval = 75 };
-                Action flush = () =>
+                Action flush = delegate
                 {
                     var lines = new List<string>();
                     bool doneNow;
@@ -2401,14 +2449,15 @@ namespace WinParted.UI
                         txt.ForeColor = passedNow ? Color.FromArgb(134, 239, 172) : Color.FromArgb(252, 165, 165);
                         btnClose.Text = "Close";
                         btnClose.Enabled = true;
+                        dlg.CancelButton = btnClose;
                         btnClose.Focus();
                     }
                 };
 
-                timer.Tick += (s, e) => flush();
-                dlg.FormClosing += (s, e) =>
+                timer.Tick += delegate { flush(); };
+                dlg.FormClosing += delegate(object s, FormClosingEventArgs e)
                 {
-                    if (isRunning && e.CloseReason == CloseReason.UserClosing)
+                    if (isRunning)
                     {
                         e.Cancel = true;
                         System.Media.SystemSounds.Beep.Play();
@@ -2417,15 +2466,15 @@ namespace WinParted.UI
                     timer.Stop();
                 };
 
-                dlg.Shown += (s, e) =>
+                dlg.Shown += delegate
                 {
                     timer.Start();
-                    var t = new Thread(() =>
+                    var t = new Thread(delegate()
                     {
                         bool result = false;
                         try
                         {
-                            result = StressTestRunner.RunAll(line =>
+                            result = StressTestRunner.RunAll(delegate(string line)
                             {
                                 lock (sync) { pendingLines.Enqueue(line); }
                             });
@@ -2455,14 +2504,8 @@ namespace WinParted.UI
                     t.Start();
                 };
 
-                try
-                {
-                    dlg.ShowDialog(this);
-                }
-                finally
-                {
-                    timer.Dispose();
-                }
+                try { dlg.ShowDialog(this); }
+                finally { timer.Dispose(); }
             }
         }
     }

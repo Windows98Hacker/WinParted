@@ -7,8 +7,8 @@ using WinParted.Models;
 namespace WinParted.UI.Dialogs
 {
     /// <summary>
-    /// Modal full-window host wrapping <see cref="IntegratedFileSystemExplorerControl"/> for dedicated
-    /// browsing of a mounted foreign or developer partition.
+    /// Modal full-window host wrapping <see cref="IntegratedFileSystemExplorerControl"/> for strictly
+    /// read-only browsing and streaming export of supported foreign filesystems.
     /// </summary>
     public class FileSystemBrowserDialog : Form
     {
@@ -16,7 +16,7 @@ namespace WinParted.UI.Dialogs
 
         public FileSystemBrowserDialog(DiskInfo disk, PartitionEntry partition, MountedReadOnlyVolume volume)
         {
-            Text = string.Format("Foreign Filesystem Explorer — {0} ({1})",
+            Text = string.Format("Foreign Filesystem Explorer (Read-Only) — {0} ({1})",
                 volume.MountPath, FileSystemColors.GetDisplayName(volume.FileSystem));
             Size = new Size(1262, 780);
             MinimumSize = new Size(ThemeManager.F987, ThemeManager.F610);
@@ -40,7 +40,7 @@ namespace WinParted.UI.Dialogs
             {
                 Dock = DockStyle.Fill,
                 Font = new Font("Segoe UI", 8.8f),
-                Text = "Read-Only mount by default. Files stream directly in 4 MiB chunks; use the red side panel only for experimental write testing.",
+                Text = "Strictly Read-Only mount. Files stream in 4 MiB chunks with native Zstd, LZFSE, LZVN, LZO1X, and Zlib decompression.",
                 TextAlign = ContentAlignment.MiddleLeft
             };
             var spacer = new Panel
@@ -66,13 +66,29 @@ namespace WinParted.UI.Dialogs
             Controls.Add(bottomBar);
             CancelButton = btnClose;
 
-            EventHandler onThemeChanged = (s, e) =>
+            FormClosing += delegate(object s, FormClosingEventArgs e)
+            {
+                if (_explorer != null && _explorer.IsExportInProgress)
+                {
+                    e.Cancel = true;
+                    var dr = MessageBox.Show(
+                        this,
+                        "A file export to the Windows host is currently running.\n\nCancel the active export?",
+                        "Export In Progress",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning);
+                    if (dr == DialogResult.Yes)
+                        _explorer.RequestCancelExport();
+                }
+            };
+
+            EventHandler onThemeChanged = delegate(object s, EventArgs e)
             {
                 if (!IsDisposed)
                     ThemeManager.ApplyTheme(this);
             };
             ThemeManager.ThemeChanged += onThemeChanged;
-            FormClosed += (s, e) => ThemeManager.ThemeChanged -= onThemeChanged;
+            FormClosed += delegate(object s, FormClosedEventArgs e) { ThemeManager.ThemeChanged -= onThemeChanged; };
 
             ThemeManager.ApplyTheme(this);
         }

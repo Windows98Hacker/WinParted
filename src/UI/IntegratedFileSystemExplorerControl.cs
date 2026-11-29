@@ -15,9 +15,8 @@ using WinParted.Models;
 namespace WinParted.UI
 {
     /// <summary>
-    /// Embedded Google Material Design 3 file explorer for browsing, searching, previewing, and
-    /// exporting foreign/developer filesystems, with an opt-in red Experimental Write sidebar powered
-    /// by <see cref="ReadOnlyFileSystemMountEngine"/>'s <c>WPRWOVL1</c> overlay.
+    /// Strictly read-only Material Design 3 file explorer for browsing, searching, previewing, and
+    /// streaming-exporting supported foreign filesystems (Ext2/3/4, Btrfs, XFS, APFS, HFS+, Classic HFS, ISO9660).
     /// </summary>
     public class IntegratedFileSystemExplorerControl : UserControl
     {
@@ -28,7 +27,6 @@ namespace WinParted.UI
         private MountedReadOnlyVolume _volume;
         private VirtualFsNode _selectedFileNode;
         private bool _isSearchActive;
-        private bool _suppressToggleEvent;
         private bool _suppressTreeEvent;
         private bool _navigatingHistory;
 
@@ -58,13 +56,6 @@ namespace WinParted.UI
         private readonly Button _btnCopySelectedToHost;
         private readonly Button _btnCopyFolderToHost;
 
-        private readonly Panel _experimentalPanel;
-        private readonly CheckBox _chkExperimentalWrite;
-        private readonly Button _btnExpWriteFile;
-        private readonly Button _btnExpWriteFolder;
-        private readonly Button _btnExpNewFolder;
-        private readonly Button _btnExpDelete;
-
         private readonly SplitContainer _mainSplit;
         private readonly SplitContainer _rightSplit;
         private readonly TreeView _treeDirs;
@@ -83,6 +74,15 @@ namespace WinParted.UI
 
         public event EventHandler VolumeStateChanged;
 
+        public bool IsExportInProgress { get { return _copyInProgress; } }
+
+        public void RequestCancelExport()
+        {
+            _copyCancelRequested = true;
+            if (_btnCancelCopy != null && !_btnCancelCopy.IsDisposed)
+                _btnCancelCopy.Enabled = false;
+        }
+
         public IntegratedFileSystemExplorerControl()
         {
             DoubleBuffered = true;
@@ -92,7 +92,6 @@ namespace WinParted.UI
 
             BuildIconLists();
 
-            // 1. Top Golden Ratio Navigation & Command Header
             _topBar = new Panel
             {
                 Dock = DockStyle.Top,
@@ -102,7 +101,6 @@ namespace WinParted.UI
                 Tag = "ElevatedPanel"
             };
 
-            // Row 1: Volume Status + Mount/Refresh + Preview Pane toggle
             var row1 = new Panel { Dock = DockStyle.Top, Height = ThemeManager.F34 };
             _btnTogglePreview = new Button
             {
@@ -113,7 +111,7 @@ namespace WinParted.UI
                 Tag = "TonalButton",
                 Margin = new Padding(ThemeManager.F8, 0, 0, 0)
             };
-            _btnTogglePreview.Click += (s, e) => TogglePreviewPane();
+            _btnTogglePreview.Click += delegate { TogglePreviewPane(); };
 
             var spacerR1 = new Panel { Dock = DockStyle.Right, Width = ThemeManager.F8, Tag = "ElevatedPanel" };
 
@@ -126,12 +124,12 @@ namespace WinParted.UI
                 Tag = "PrimaryButton",
                 Visible = false
             };
-            _btnMountNow.Click += (s, e) => MountCurrentPartitionInteractive();
+            _btnMountNow.Click += delegate { if (!_copyInProgress) MountCurrentPartitionInteractive(); };
 
             _lblVolumeBanner = new Label
             {
                 Dock = DockStyle.Fill,
-                Text = "Foreign Filesystem Explorer — select a non-Microsoft/dev partition (ext2/3/4, Btrfs, XFS, F2FS, ZFS, SquashFS, ISO9660, UDF, APFS, HFS+)",
+                Text = "Foreign Filesystem Explorer — select an Ext2/3/4, Btrfs, XFS, APFS, HFS+, Classic HFS, or ISO9660 partition",
                 Font = new Font("Segoe UI", 9.0f, FontStyle.Bold),
                 TextAlign = ContentAlignment.MiddleLeft,
                 AutoEllipsis = true,
@@ -144,7 +142,6 @@ namespace WinParted.UI
             row1.Controls.Add(new Panel { Dock = DockStyle.Right, Width = ThemeManager.F8, Tag = "ElevatedPanel" });
             row1.Controls.Add(_btnTogglePreview);
 
-            // Row 2: Explorer Navigation (Back / Forward / Up / Address Bar 61.8% / Search 38.2% / View Mode)
             var row2 = new TableLayoutPanel
             {
                 Dock = DockStyle.Top,
@@ -154,44 +151,33 @@ namespace WinParted.UI
                 Margin = new Padding(0, ThemeManager.F5, 0, ThemeManager.F3),
                 Padding = new Padding(0, ThemeManager.F3, 0, ThemeManager.F3)
             };
-            row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); // Back
-            row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); // Forward
-            row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); // Up
-            row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); // "Path:"
-            row2.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 61.8f)); // Address Bar (\u03C6 Major)
-            row2.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38.2f)); // Search Box (\u03C6 Minor)
-            row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); // Search btn
-            row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); // Clear btn
-            row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); // "View:"
-            row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); // View Mode Combo
+            row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            row2.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 61.8f));
+            row2.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38.2f));
+            row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
             _btnBack = MakeNavButton("\u2190", "Back to previous directory");
             _btnBack.Enabled = false;
-            _btnBack.Click += (s, e) => NavigateBack();
+            _btnBack.Click += delegate { NavigateBack(); };
 
             _btnForward = MakeNavButton("\u2192", "Forward to next directory");
             _btnForward.Enabled = false;
-            _btnForward.Click += (s, e) => NavigateForward();
+            _btnForward.Click += delegate { NavigateForward(); };
 
             _btnUp = MakeNavButton("\u2191", "Up to parent folder");
             _btnUp.Enabled = false;
-            _btnUp.Click += (s, e) => NavigateUp();
+            _btnUp.Click += delegate { NavigateUp(); };
 
-            var lblPath = new Label
-            {
-                Text = "Path:",
-                AutoSize = true,
-                Anchor = AnchorStyles.Left,
-                Margin = new Padding(4, 0, 4, 0)
-            };
+            var lblPath = new Label { Text = "Path:", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(4, 0, 4, 0) };
 
-            _txtPath = new TextBox
-            {
-                Dock = DockStyle.Fill,
-                Margin = new Padding(0, 2, 8, 2),
-                Enabled = false
-            };
-            _txtPath.KeyDown += (s, e) =>
+            _txtPath = new TextBox { Dock = DockStyle.Fill, Margin = new Padding(0, 2, 8, 2), Enabled = false };
+            _txtPath.KeyDown += delegate(object s, KeyEventArgs e)
             {
                 if (e.KeyCode == Keys.Enter)
                 {
@@ -200,13 +186,8 @@ namespace WinParted.UI
                 }
             };
 
-            _txtSearch = new TextBox
-            {
-                Dock = DockStyle.Fill,
-                Margin = new Padding(0, 2, 4, 2),
-                Enabled = false
-            };
-            _txtSearch.KeyDown += (s, e) =>
+            _txtSearch = new TextBox { Dock = DockStyle.Fill, Margin = new Padding(0, 2, 4, 2), Enabled = false };
+            _txtSearch.KeyDown += delegate(object s, KeyEventArgs e)
             {
                 if (e.KeyCode == Keys.Enter)
                 {
@@ -215,42 +196,18 @@ namespace WinParted.UI
                 }
             };
 
-            _btnSearch = new Button
-            {
-                Text = "Search",
-                Size = new Size(ThemeManager.F89, 26),
-                Margin = new Padding(0, 0, ThemeManager.F5, 0),
-                Tag = "TonalButton",
-                Enabled = false
-            };
-            _btnSearch.Click += (s, e) => ExecuteSearch();
+            _btnSearch = new Button { Text = "Search", Size = new Size(ThemeManager.F89, 26), Margin = new Padding(0, 0, ThemeManager.F5, 0), Tag = "TonalButton", Enabled = false };
+            _btnSearch.Click += delegate { ExecuteSearch(); };
 
-            _btnClearSearch = new Button
-            {
-                Text = "Clear",
-                Size = new Size(68, 26),
-                Margin = new Padding(0, 0, ThemeManager.F8, 0),
-                Enabled = false
-            };
-            _btnClearSearch.Click += (s, e) => ClearSearch();
+            _btnClearSearch = new Button { Text = "Clear", Size = new Size(68, 26), Margin = new Padding(0, 0, ThemeManager.F8, 0), Enabled = false };
+            _btnClearSearch.Click += delegate { ClearSearch(); };
 
-            var lblView = new Label
-            {
-                Text = "View:",
-                AutoSize = true,
-                Anchor = AnchorStyles.Left,
-                Margin = new Padding(0, 0, 4, 0)
-            };
+            var lblView = new Label { Text = "View:", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 4, 0) };
 
-            _cmbViewMode = new ComboBox
-            {
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                Width = 108,
-                Margin = new Padding(0, 2, 0, 2)
-            };
+            _cmbViewMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 108, Margin = new Padding(0, 2, 0, 2) };
             _cmbViewMode.Items.AddRange(new object[] { "Details", "Tiles", "Large Icons", "List" });
             _cmbViewMode.SelectedIndex = 0;
-            _cmbViewMode.SelectedIndexChanged += (s, e) => ApplySelectedViewMode();
+            _cmbViewMode.SelectedIndexChanged += delegate { ApplySelectedViewMode(); };
 
             row2.Controls.Add(_btnBack, 0, 0);
             row2.Controls.Add(_btnForward, 1, 0);
@@ -263,7 +220,6 @@ namespace WinParted.UI
             row2.Controls.Add(lblView, 8, 0);
             row2.Controls.Add(_cmbViewMode, 9, 0);
 
-            // Row 3: Export Actions (Golden Ratio buttons)
             var row3 = new FlowLayoutPanel
             {
                 Dock = DockStyle.Top,
@@ -282,7 +238,7 @@ namespace WinParted.UI
                 Tag = "PrimaryButton",
                 Enabled = false
             };
-            _btnCopySelectedToHost.Click += (s, e) => ExportSelectedNodeToHost();
+            _btnCopySelectedToHost.Click += delegate { ExportSelectedNodeToHost(); };
 
             _btnCopyFolderToHost = new Button
             {
@@ -292,7 +248,7 @@ namespace WinParted.UI
                 Tag = "TonalButton",
                 Enabled = false
             };
-            _btnCopyFolderToHost.Click += (s, e) => ExportCurrentDirectoryToHost();
+            _btnCopyFolderToHost.Click += delegate { ExportCurrentDirectoryToHost(); };
 
             row3.Controls.Add(_btnCopySelectedToHost);
             row3.Controls.Add(_btnCopyFolderToHost);
@@ -301,95 +257,6 @@ namespace WinParted.UI
             _topBar.Controls.Add(row2);
             _topBar.Controls.Add(row1);
 
-            // 2. Right Side Panel — Vivid Red Experimental Write Mode (only visible when mounted on an unsupported FS)
-            _experimentalPanel = new Panel
-            {
-                Dock = DockStyle.Right,
-                Width = 288,
-                Padding = new Padding(ThemeManager.F13),
-                Visible = false,
-                Tag = "ExperimentalPanel"
-            };
-            _experimentalPanel.Paint += OnExperimentalPanelPaint;
-
-            var expHeader = new Panel
-            {
-                Dock = DockStyle.Top,
-                Height = ThemeManager.F34,
-                Padding = new Padding(ThemeManager.F8, ThemeManager.F5, ThemeManager.F8, ThemeManager.F5),
-                Tag = "ExperimentalHeaderPanel"
-            };
-            expHeader.Controls.Add(new Label
-            {
-                Dock = DockStyle.Fill,
-                Text = "EXPERIMENTAL WRITE",
-                Font = new Font("Segoe UI", 8.8f, FontStyle.Bold),
-                ForeColor = Color.White,
-                TextAlign = ContentAlignment.MiddleCenter,
-                Tag = "KeepForeColor"
-            });
-
-            var lblExpWarn = new Label
-            {
-                Dock = DockStyle.Top,
-                AutoSize = true,
-                MaximumSize = new Size(256, 0),
-                Padding = new Padding(0, ThemeManager.F8, 0, ThemeManager.F8),
-                Text = "EXPERIMENTAL: Writing files or folders to non-Microsoft partitions may risk data loss. Off by default.",
-                Font = new Font("Segoe UI", 8.2f, FontStyle.Bold),
-                Tag = "ExperimentalLabel"
-            };
-            _experimentalPanel.ClientSizeChanged += (s, e) =>
-            {
-                if (!_experimentalPanel.IsDisposed && !lblExpWarn.IsDisposed)
-                    lblExpWarn.MaximumSize = new Size(Math.Max(ThemeManager.F144, _experimentalPanel.ClientSize.Width - ThemeManager.F21 - ThemeManager.F5), 0);
-            };
-
-            _chkExperimentalWrite = new CheckBox
-            {
-                Dock = DockStyle.Top,
-                Height = ThemeManager.F34,
-                Appearance = Appearance.Button,
-                TextAlign = ContentAlignment.MiddleCenter,
-                Text = "Experimental Write: OFF",
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
-                Tag = "ExperimentalToggle",
-                Enabled = false
-            };
-            _chkExperimentalWrite.CheckedChanged += OnExperimentalToggleChanged;
-
-            var expButtonsStack = new FlowLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                FlowDirection = FlowDirection.TopDown,
-                WrapContents = false,
-                Padding = new Padding(0, 8, 0, 0),
-                AutoScroll = true
-            };
-
-            _btnExpWriteFile = MakeExperimentalButton("+ Write File from Host...");
-            _btnExpWriteFile.Click += (s, e) => WriteHostFileInteractive();
-
-            _btnExpWriteFolder = MakeExperimentalButton("+ Write Folder from Host...");
-            _btnExpWriteFolder.Click += (s, e) => WriteHostFolderInteractive();
-
-            _btnExpNewFolder = MakeExperimentalButton("+ New Folder...");
-            _btnExpNewFolder.Click += (s, e) => CreateDirectoryInteractive();
-
-            _btnExpDelete = MakeExperimentalButton("Delete Selected Entry");
-            _btnExpDelete.Click += (s, e) => DeleteSelectedInteractive();
-
-            expButtonsStack.Controls.Add(_btnExpWriteFile);
-            expButtonsStack.Controls.Add(_btnExpWriteFolder);
-            expButtonsStack.Controls.Add(_btnExpNewFolder);
-            expButtonsStack.Controls.Add(_btnExpDelete);
-
-            _experimentalPanel.Controls.Add(expButtonsStack);
-            _experimentalPanel.Controls.Add(_chkExperimentalWrite);
-            _experimentalPanel.Controls.Add(lblExpWarn);
-            _experimentalPanel.Controls.Add(expHeader);
-
-            // 3. Bottom Explorer Status & Live Multi-GB Copy Progress Bar
             _statusBar = new Panel
             {
                 Dock = DockStyle.Bottom,
@@ -406,7 +273,7 @@ namespace WinParted.UI
                 Visible = false,
                 Tag = "DangerButton"
             };
-            _btnCancelCopy.Click += (s, e) => { _copyCancelRequested = true; _btnCancelCopy.Enabled = false; };
+            _btnCancelCopy.Click += delegate { RequestCancelExport(); };
 
             var copySpacer = new Panel { Dock = DockStyle.Right, Width = ThemeManager.F8, Tag = "StatusBar" };
 
@@ -434,7 +301,6 @@ namespace WinParted.UI
             _statusBar.Controls.Add(_copyProgressBar);
             _statusBar.Controls.Add(_btnCancelCopy);
 
-            // 4. Center Directory Tree + File Explorer View + Collapsible Preview Pane (Golden Ratio Splitters)
             _mainSplit = new SplitContainer
             {
                 Size = new Size(760, 470),
@@ -458,7 +324,12 @@ namespace WinParted.UI
                 SelectedImageIndex = 1,
                 ItemHeight = 22
             };
-            _treeDirs.AfterSelect += (s, e) => OnDirectorySelected();
+            _treeDirs.BeforeSelect += delegate(object s, TreeViewCancelEventArgs e)
+            {
+                if (_copyInProgress && !_suppressTreeEvent)
+                    e.Cancel = true;
+            };
+            _treeDirs.AfterSelect += delegate { OnDirectorySelected(); };
             _mainSplit.Panel1.Controls.Add(_treeDirs);
 
             _rightSplit = new SplitContainer
@@ -471,7 +342,7 @@ namespace WinParted.UI
                 SplitterWidth = ThemeManager.F8
             };
             ThemeManager.ApplyGoldenSplitter(_rightSplit, true, ThemeManager.F144, ThemeManager.F89);
-            _rightSplit.Resize += (s, e) => ThemeManager.ApplyGoldenSplitter(_rightSplit, true, ThemeManager.F144, ThemeManager.F89);
+            _rightSplit.Resize += delegate { ThemeManager.ApplyGoldenSplitter(_rightSplit, true, ThemeManager.F144, ThemeManager.F89); };
             _mainSplit.Panel2.Controls.Add(_rightSplit);
 
             _entryContextMenu = BuildEntryContextMenu();
@@ -495,12 +366,12 @@ namespace WinParted.UI
             _lvEntries.Columns.Add("Permissions", 106);
             _lvEntries.Columns.Add("Path", 120);
             _lvEntries.Columns.Add("ID", 48);
-            _lvEntries.Resize += (s, e) => AutoSizeEntryColumns();
+            _lvEntries.Resize += delegate { AutoSizeEntryColumns(); };
             _lvEntries.ListViewItemSorter = new EntryListComparer(this);
             _lvEntries.ColumnClick += OnListViewColumnClick;
-            _lvEntries.SelectedIndexChanged += (s, e) => OnEntrySelected();
-            _lvEntries.DoubleClick += (s, e) => OnEntryDoubleClick();
-            _lvEntries.KeyDown += (s, e) =>
+            _lvEntries.SelectedIndexChanged += delegate { OnEntrySelected(); };
+            _lvEntries.DoubleClick += delegate { OnEntryDoubleClick(); };
+            _lvEntries.KeyDown += delegate(object s, KeyEventArgs e)
             {
                 if (e.KeyCode == Keys.Enter)
                 {
@@ -533,7 +404,7 @@ namespace WinParted.UI
                 Text = "Hex View",
                 Checked = false
             };
-            _chkHexView.CheckedChanged += (s, e) => RenderSelectedFilePreview();
+            _chkHexView.CheckedChanged += delegate { RenderSelectedFilePreview(); };
 
             _lblSelectedFile = new Label
             {
@@ -560,13 +431,11 @@ namespace WinParted.UI
             previewContainer.Controls.Add(_txtPreview);
             previewContainer.Controls.Add(previewBar);
 
-            // Control assembly order
             Controls.Add(_mainSplit);
-            Controls.Add(_experimentalPanel);
             Controls.Add(_statusBar);
             Controls.Add(_topBar);
 
-            Load += (s, e) =>
+            Load += delegate
             {
                 SetSplitterDistanceSafe(_mainSplit, ThemeManager.F233);
                 ThemeManager.ApplyGoldenSplitter(_rightSplit, true, ThemeManager.F144, ThemeManager.F89);
@@ -574,10 +443,6 @@ namespace WinParted.UI
             };
 
             EnableSmoothRepaint(this);
-            EnableSmoothRepaint(_experimentalPanel);
-            EnableSmoothRepaint(expHeader);
-            EnableSmoothRepaint(lblExpWarn);
-            EnableSmoothRepaint(expButtonsStack);
             EnableSmoothRepaint(_topBar);
             EnableSmoothRepaint(_statusBar);
             EnableSmoothRepaint(_mainSplit);
@@ -593,23 +458,31 @@ namespace WinParted.UI
             ThemeManager.ApplyTheme(this);
         }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_smallIcons != null) { _smallIcons.Dispose(); _smallIcons = null; }
+                if (_largeIcons != null) { _largeIcons.Dispose(); _largeIcons = null; }
+                if (_entryContextMenu != null) _entryContextMenu.Dispose();
+                if (_toolTip != null) _toolTip.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
         private static void EnableSmoothRepaint(Control ctrl)
         {
             if (ctrl == null) return;
             try
             {
                 var dbProp = typeof(Control).GetProperty("DoubleBuffered", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-                if (dbProp != null)
-                    dbProp.SetValue(ctrl, true, null);
+                if (dbProp != null) dbProp.SetValue(ctrl, true, null);
                 var rrProp = typeof(Control).GetProperty("ResizeRedraw", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-                if (rrProp != null)
-                    rrProp.SetValue(ctrl, true, null);
+                if (rrProp != null) rrProp.SetValue(ctrl, true, null);
             }
-            catch
-            {
-            }
-            ctrl.Resize += (s, e) => { if (!ctrl.IsDisposed) ctrl.Invalidate(true); };
-            ctrl.SizeChanged += (s, e) => { if (!ctrl.IsDisposed) ctrl.Invalidate(true); };
+            catch { }
+            ctrl.Resize += delegate { if (!ctrl.IsDisposed) ctrl.Invalidate(true); };
+            ctrl.SizeChanged += delegate { if (!ctrl.IsDisposed) ctrl.Invalidate(true); };
         }
 
         private Button MakeNavButton(string symbol, string tip)
@@ -634,10 +507,10 @@ namespace WinParted.UI
             int avail = _lvEntries.ClientSize.Width;
             if (avail < 320) return;
 
-            int fixedW = 86 + 74 + 134 + 106 + 48; // Type + Size + Modified + Permissions + ID = 448
+            int fixedW = 86 + 74 + 134 + 106 + 48;
             int flex = Math.Max(ThemeManager.F233, avail - fixedW - ThemeManager.F5);
-            int colName = Math.Max(ThemeManager.F144, ThemeManager.GoldenMajor(flex)); // 61.8% Name
-            int colPath = Math.Max(ThemeManager.F89, flex - colName);                 // 38.2% Path
+            int colName = Math.Max(ThemeManager.F144, ThemeManager.GoldenMajor(flex));
+            int colPath = Math.Max(ThemeManager.F89, flex - colName);
 
             _lvEntries.Columns[0].Width = colName;
             _lvEntries.Columns[1].Width = 86;
@@ -652,26 +525,26 @@ namespace WinParted.UI
         {
             var cms = new ContextMenuStrip();
             var mOpen = new ToolStripMenuItem("Open");
-            mOpen.Click += (s, e) => OnEntryDoubleClick();
+            mOpen.Click += delegate { OnEntryDoubleClick(); };
 
             var mCopy = new ToolStripMenuItem("Copy to Host...");
-            mCopy.Click += (s, e) => ExportSelectedNodeToHost();
+            mCopy.Click += delegate { ExportSelectedNodeToHost(); };
 
             var mUp = new ToolStripMenuItem("Go Up One Folder");
-            mUp.Click += (s, e) => NavigateUp();
+            mUp.Click += delegate { NavigateUp(); };
 
             var mRefresh = new ToolStripMenuItem("Refresh");
-            mRefresh.Click += (s, e) => { if (_volume != null) MountCurrentPartitionInteractive(); };
+            mRefresh.Click += delegate { if (_volume != null && !_copyInProgress) MountCurrentPartitionInteractive(); };
 
             cms.Items.AddRange(new ToolStripItem[] { mOpen, mCopy, new ToolStripSeparator(), mUp, mRefresh });
-            cms.Opening += (s, e) =>
+            cms.Opening += delegate
             {
                 bool hasSel = _lvEntries.SelectedItems.Count > 0;
                 bool isNode = hasSel && (_lvEntries.SelectedItems[0].Tag is VirtualFsNode);
-                mOpen.Enabled = hasSel;
+                mOpen.Enabled = hasSel && !_copyInProgress;
                 mCopy.Enabled = isNode && !_copyInProgress;
-                mUp.Enabled = CanNavigateUp();
-                mRefresh.Enabled = _volume != null;
+                mUp.Enabled = CanNavigateUp() && !_copyInProgress;
+                mRefresh.Enabled = _volume != null && !_copyInProgress;
             };
             ThemeManager.ApplyContextMenu(cms);
             return cms;
@@ -685,8 +558,12 @@ namespace WinParted.UI
             string[] keys = new string[] { "folder", "folder_open", "up", "file", "disk_image", "config", "bundle" };
             for (int i = 0; i < keys.Length; i++)
             {
-                _smallIcons.Images.Add(keys[i], DrawM3Icon(keys[i], 16));
-                _largeIcons.Images.Add(keys[i], DrawM3Icon(keys[i], 32));
+                using (var sBmp = DrawM3Icon(keys[i], 16))
+                using (var lBmp = DrawM3Icon(keys[i], 32))
+                {
+                    _smallIcons.Images.Add(keys[i], (Bitmap)sBmp.Clone());
+                    _largeIcons.Images.Add(keys[i], (Bitmap)lBmp.Clone());
+                }
             }
         }
 
@@ -790,42 +667,11 @@ namespace WinParted.UI
             sc.SplitterDistance = Math.Max(min, Math.Min(max, desired));
         }
 
-        private Button MakeExperimentalButton(string text)
-        {
-            return new Button
-            {
-                Text = text,
-                Width = 258,
-                Height = ThemeManager.F34,
-                Margin = new Padding(0, 0, 0, ThemeManager.F8),
-                TextAlign = ContentAlignment.MiddleLeft,
-                Padding = new Padding(ThemeManager.F8, 0, ThemeManager.F5, 0),
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
-                Tag = "DangerButton",
-                Enabled = false
-            };
-        }
-
-        private void OnExperimentalPanelPaint(object sender, PaintEventArgs e)
-        {
-            var r = _experimentalPanel.ClientRectangle;
-            using (var bg = new SolidBrush(_experimentalPanel.BackColor))
-            {
-                e.Graphics.FillRectangle(bg, r);
-            }
-            using (var pen = new Pen(ThemeManager.AccentRed, 2))
-            {
-                pen.Alignment = PenAlignment.Inset;
-                e.Graphics.DrawRectangle(pen, 0, 0, Math.Max(1, r.Width - 1), Math.Max(1, r.Height - 1));
-            }
-        }
-
-        /// <summary>
-        /// Binds the explorer UI to the newly selected disk/partition, auto-mounting virtual partitions
-        /// when <paramref name="autoMount"/> is true or reusing an existing mount session.
-        /// </summary>
         public void BindPartition(DiskInfo disk, PartitionEntry partition, MountedReadOnlyVolume mountedVol, bool autoMount)
         {
+            if (_copyInProgress)
+                return;
+
             _disk = disk;
             _partition = partition;
             _selectedFileNode = null;
@@ -883,26 +729,21 @@ namespace WinParted.UI
             _btnUp.Enabled = false;
             _btnCopySelectedToHost.Enabled = false;
             _btnCopyFolderToHost.Enabled = false;
-            _experimentalPanel.Visible = false;
-            _chkExperimentalWrite.Enabled = false;
-            SetExperimentalWriteUiChecked(false);
 
             if (part == null || part.IsUnallocated)
             {
                 _lblVolumeBanner.ForeColor = ThemeManager.TextSecondary;
-                _lblVolumeBanner.Text = "Foreign Filesystem Explorer — select an ext2/3/4, Btrfs, XFS, F2FS, ZFS, SquashFS, ISO9660, UDF, APFS, HFS+, or HFS partition.";
-                _txtPreview.Text = "No foreign filesystem partition selected.";
+                _lblVolumeBanner.Text = "Foreign Filesystem Explorer — select an Ext2/3/4, Btrfs, XFS, APFS, HFS+, Classic HFS, or ISO9660 partition.";
+                _txtPreview.Text = "No supported foreign filesystem partition selected.";
                 _lblExplorerStatus.Text = "Ready";
             }
             else
             {
                 _lblVolumeBanner.ForeColor = ThemeManager.TextSecondary;
-                _lblVolumeBanner.Text = string.Format("Native Windows FS ({0}) — browse directly in Windows Explorer.", FileSystemColors.GetDisplayName(part.FileSystem));
-                _txtPreview.Text = string.Format("Selected partition uses {0} ({1}), which is natively supported by Windows.",
-                    FileSystemColors.GetDisplayName(part.FileSystem), part.ShortDeviceName);
-                _lblExplorerStatus.Text = part.ShortDeviceName + " (Native Windows Filesystem)";
+                _lblVolumeBanner.Text = string.Format("Read-only directory explorer is not applicable to {0}.", FileSystemColors.GetDisplayName(part.FileSystem));
+                _txtPreview.Text = string.Format("Selected partition uses {0} ({1}).", FileSystemColors.GetDisplayName(part.FileSystem), part.ShortDeviceName);
+                _lblExplorerStatus.Text = part.ShortDeviceName;
             }
-            UpdateExperimentalActionStates();
         }
 
         private void RenderUnmountedState(PartitionEntry part, string errorMessage)
@@ -921,64 +762,35 @@ namespace WinParted.UI
             _btnUp.Enabled = false;
             _btnCopySelectedToHost.Enabled = false;
             _btnCopyFolderToHost.Enabled = false;
-            _experimentalPanel.Visible = false;
-            _chkExperimentalWrite.Enabled = false;
-            SetExperimentalWriteUiChecked(false);
 
             _lblVolumeBanner.ForeColor = ThemeManager.AccentAmber;
-            _lblVolumeBanner.Text = string.Format("{0} ({1}) is not mounted yet — click 'Mount (Read-Only)' to browse or copy files.",
+            _lblVolumeBanner.Text = string.Format("{0} ({1}) is not mounted yet — click 'Mount (Read-Only)' to browse or export files.",
                 part.ShortDeviceName, FileSystemColors.GetDisplayName(part.FileSystem));
             _txtPreview.Text = string.IsNullOrEmpty(errorMessage)
-                ? "Click 'Mount (Read-Only)' in the top-right corner of this explorer or double-click the partition to load its directory tree."
-                : ("Unable to mount automatically: " + errorMessage);
+                ? "Click 'Mount (Read-Only)' in the top-right corner or double-click the partition to load its directory tree."
+                : ("Unable to mount: " + errorMessage);
             _lblExplorerStatus.Text = "Not mounted";
-            UpdateExperimentalActionStates();
         }
 
         private void RenderMountedVolume()
         {
-            bool showExperimental = (_volume != null && _partition != null && !_partition.IsUnallocated &&
-                ReadOnlyFileSystemMountEngine.IsSupportedNonMicrosoftFs(_partition.FileSystem));
-
             _btnMountNow.Visible = true;
             _btnMountNow.Text = "Refresh";
-            _txtSearch.Enabled = true;
-            _txtPath.Enabled = true;
-            _btnSearch.Enabled = true;
-            _btnClearSearch.Enabled = _isSearchActive;
+            _txtSearch.Enabled = !_copyInProgress;
+            _txtPath.Enabled = !_copyInProgress;
+            _btnSearch.Enabled = !_copyInProgress;
+            _btnClearSearch.Enabled = _isSearchActive && !_copyInProgress;
             _btnCopyFolderToHost.Enabled = (_volume != null && _volume.RootNode != null && !_copyInProgress);
-            _experimentalPanel.Visible = showExperimental;
-            _chkExperimentalWrite.Enabled = (_volume != null && showExperimental);
 
-            SetExperimentalWriteUiChecked(_volume != null && _volume.ExperimentalWriteEnabled);
             UpdateBannerText();
             PopulateDirectoryTree();
-            UpdateExperimentalActionStates();
-            if (showExperimental)
-                _experimentalPanel.Invalidate(true);
         }
 
         private void UpdateBannerText()
         {
             if (_volume == null) return;
-            if (_volume.ExperimentalWriteEnabled)
-            {
-                _lblVolumeBanner.ForeColor = ThemeManager.AccentRed;
-                string modeLabel = _volume.OverlayUsingHostShadow ? "EXPERIMENTAL RW [EXP-RW SHADOW]" : "EXPERIMENTAL RW ACTIVE";
-                _lblVolumeBanner.Text = string.Format("{0}  |  {1} ({2})  |  Label: {3}",
-                    modeLabel, _volume.MountPath, FileSystemColors.GetDisplayName(_volume.FileSystem),
-                    string.IsNullOrEmpty(_volume.Label) ? "(none)" : _volume.Label);
-            }
-            else
-            {
-                _lblVolumeBanner.ForeColor = ThemeManager.AccentGreen;
-                string roLabel = _volume.OverlayUsingHostShadow ? "READ-ONLY MOUNT + SHADOW OVERLAY" : "READ-ONLY MOUNT";
-                _lblVolumeBanner.Text = string.Format("{0}  |  {1}  |  {2}",
-                    roLabel, _volume.MountPath, _volume.SuperblockSummary);
-            }
-
-            if (_volume.OverlayUsingHostShadow && _lblExplorerStatus != null)
-                _lblExplorerStatus.Text = "[EXP-RW SHADOW] " + (_volume.OverlayShadowMessage ?? "Host shadow overlay active.");
+            _lblVolumeBanner.ForeColor = ThemeManager.AccentGreen;
+            _lblVolumeBanner.Text = string.Format("READ-ONLY MOUNT  |  {0}  |  {1}", _volume.MountPath, _volume.SuperblockSummary);
         }
 
         private void TogglePreviewPane()
@@ -990,30 +802,18 @@ namespace WinParted.UI
         private void ApplySelectedViewMode()
         {
             string mode = _cmbViewMode.SelectedItem as string;
-            if (mode == "Tiles")
-            {
-                _lvEntries.View = View.Tile;
-                _lvEntries.TileSize = new Size(210, 44);
-            }
-            else if (mode == "Large Icons")
-            {
-                _lvEntries.View = View.LargeIcon;
-            }
-            else if (mode == "List")
-            {
-                _lvEntries.View = View.List;
-            }
-            else
-            {
-                _lvEntries.View = View.Details;
-            }
+            if (mode == "Tiles") { _lvEntries.View = View.Tile; _lvEntries.TileSize = new Size(210, 44); }
+            else if (mode == "Large Icons") _lvEntries.View = View.LargeIcon;
+            else if (mode == "List") _lvEntries.View = View.List;
+            else _lvEntries.View = View.Details;
+
             ThemeManager.ApplyListViewHeaderTheme(_lvEntries);
             AutoSizeEntryColumns();
         }
 
         private void MountCurrentPartitionInteractive()
         {
-            if (_disk == null || _partition == null || _partition.IsUnallocated) return;
+            if (_copyInProgress || _disk == null || _partition == null || _partition.IsUnallocated) return;
             try
             {
                 _volume = ReadOnlyFileSystemMountEngine.MountReadOnly(_disk, _partition, false);
@@ -1082,7 +882,7 @@ namespace WinParted.UI
 
         private void OnDirectorySelected()
         {
-            if (_suppressTreeEvent) return;
+            if (_suppressTreeEvent || _copyInProgress) return;
             _isSearchActive = false;
             _btnClearSearch.Enabled = false;
 
@@ -1113,9 +913,15 @@ namespace WinParted.UI
 
         private void UpdateNavigationButtons()
         {
-            _btnBack.Enabled = (_navIndex > 0);
-            _btnForward.Enabled = (_navIndex >= 0 && _navIndex + 1 < _navHistory.Count);
-            _btnUp.Enabled = CanNavigateUp();
+            bool navAllowed = !_copyInProgress;
+            _btnBack.Enabled = navAllowed && (_navIndex > 0);
+            _btnForward.Enabled = navAllowed && (_navIndex >= 0 && _navIndex + 1 < _navHistory.Count);
+            _btnUp.Enabled = navAllowed && CanNavigateUp();
+            _btnMountNow.Enabled = navAllowed;
+            _txtPath.Enabled = navAllowed && _volume != null;
+            _txtSearch.Enabled = navAllowed && _volume != null;
+            _btnSearch.Enabled = navAllowed && _volume != null;
+            _btnClearSearch.Enabled = navAllowed && _isSearchActive;
         }
 
         private bool CanNavigateUp()
@@ -1127,20 +933,21 @@ namespace WinParted.UI
 
         private void NavigateBack()
         {
-            if (_navIndex <= 0) return;
+            if (_copyInProgress || _navIndex <= 0) return;
             _navIndex--;
             NavigateToPathInternal(_navHistory[_navIndex], true);
         }
 
         private void NavigateForward()
         {
-            if (_navIndex + 1 >= _navHistory.Count) return;
+            if (_copyInProgress || _navIndex + 1 >= _navHistory.Count) return;
             _navIndex++;
             NavigateToPathInternal(_navHistory[_navIndex], true);
         }
 
         private void NavigateUp()
         {
+            if (_copyInProgress) return;
             if (_isSearchActive)
             {
                 ClearSearch();
@@ -1156,6 +963,7 @@ namespace WinParted.UI
 
         private void NavigateToTypedPath()
         {
+            if (_copyInProgress) return;
             string target = (_txtPath.Text ?? string.Empty).Trim();
             if (target.Length == 0) target = "/";
             if (!target.StartsWith("/")) target = "/" + target;
@@ -1165,6 +973,7 @@ namespace WinParted.UI
 
         private bool NavigateToPathInternal(string path, bool fromHistory)
         {
+            if (_copyInProgress) return false;
             TreeNode tn = FindTreeNodeByPath(_treeDirs.Nodes, path);
             if (tn == null) return false;
 
@@ -1258,29 +1067,19 @@ namespace WinParted.UI
                     ? "No matching files or directories found."
                     : "Select a search hit to preview or copy to host, or double-click a directory to open it.";
             }
-            UpdateExperimentalActionStates();
         }
 
         private void OnListViewColumnClick(object sender, ColumnClickEventArgs e)
         {
-            if (_sortColumn == e.Column)
-                _sortAscending = !_sortAscending;
-            else
-            {
-                _sortColumn = e.Column;
-                _sortAscending = true;
-            }
+            if (_sortColumn == e.Column) _sortAscending = !_sortAscending;
+            else { _sortColumn = e.Column; _sortAscending = true; }
             _lvEntries.Sort();
         }
 
         private class EntryListComparer : IComparer
         {
             private readonly IntegratedFileSystemExplorerControl _owner;
-
-            public EntryListComparer(IntegratedFileSystemExplorerControl owner)
-            {
-                _owner = owner;
-            }
+            public EntryListComparer(IntegratedFileSystemExplorerControl owner) { _owner = owner; }
 
             public int Compare(object x, object y)
             {
@@ -1302,45 +1101,24 @@ namespace WinParted.UI
                 int cmp = 0;
                 switch (_owner._sortColumn)
                 {
-                    case 1:
-                        cmp = string.Compare(lx.SubItems[1].Text, ly.SubItems[1].Text, StringComparison.OrdinalIgnoreCase);
-                        break;
-                    case 2:
-                        cmp = nx.SizeBytes.CompareTo(ny.SizeBytes);
-                        break;
-                    case 3:
-                        cmp = nx.ModifiedUtc.CompareTo(ny.ModifiedUtc);
-                        break;
-                    case 4:
-                        cmp = string.Compare(nx.PermissionsString, ny.PermissionsString, StringComparison.OrdinalIgnoreCase);
-                        break;
-                    case 5:
-                        cmp = string.Compare(nx.FullPath, ny.FullPath, StringComparison.OrdinalIgnoreCase);
-                        break;
-                    case 6:
-                        cmp = nx.InodeOrObjectId.CompareTo(ny.InodeOrObjectId);
-                        break;
-                    default:
-                        cmp = string.Compare(nx.Name, ny.Name, StringComparison.OrdinalIgnoreCase);
-                        break;
+                    case 1: cmp = string.Compare(lx.SubItems[1].Text, ly.SubItems[1].Text, StringComparison.OrdinalIgnoreCase); break;
+                    case 2: cmp = nx.SizeBytes.CompareTo(ny.SizeBytes); break;
+                    case 3: cmp = nx.ModifiedUtc.CompareTo(ny.ModifiedUtc); break;
+                    case 4: cmp = string.Compare(nx.PermissionsString, ny.PermissionsString, StringComparison.OrdinalIgnoreCase); break;
+                    case 5: cmp = string.Compare(nx.FullPath, ny.FullPath, StringComparison.OrdinalIgnoreCase); break;
+                    case 6: cmp = nx.InodeOrObjectId.CompareTo(ny.InodeOrObjectId); break;
+                    default: cmp = string.Compare(nx.Name, ny.Name, StringComparison.OrdinalIgnoreCase); break;
                 }
-
-                if (cmp == 0)
-                    cmp = string.Compare(nx.Name, ny.Name, StringComparison.OrdinalIgnoreCase);
-
+                if (cmp == 0) cmp = string.Compare(nx.Name, ny.Name, StringComparison.OrdinalIgnoreCase);
                 return _owner._sortAscending ? cmp : -cmp;
             }
         }
 
         private void ExecuteSearch()
         {
-            if (_volume == null) return;
+            if (_copyInProgress || _volume == null) return;
             string q = _txtSearch.Text.Trim();
-            if (q.Length == 0)
-            {
-                ClearSearch();
-                return;
-            }
+            if (q.Length == 0) { ClearSearch(); return; }
 
             var matches = ReadOnlyFileSystemMountEngine.SearchVolume(_volume, q);
             _isSearchActive = true;
@@ -1352,6 +1130,7 @@ namespace WinParted.UI
 
         private void ClearSearch()
         {
+            if (_copyInProgress) return;
             _txtSearch.Text = string.Empty;
             _isSearchActive = false;
             _btnClearSearch.Enabled = false;
@@ -1364,7 +1143,6 @@ namespace WinParted.UI
             {
                 _selectedFileNode = null;
                 _btnCopySelectedToHost.Enabled = false;
-                UpdateExperimentalActionStates();
                 return;
             }
 
@@ -1373,7 +1151,6 @@ namespace WinParted.UI
                 _selectedFileNode = null;
                 _btnCopySelectedToHost.Enabled = false;
                 _lblSelectedFile.Text = "Parent Directory (..)";
-                UpdateExperimentalActionStates();
                 return;
             }
 
@@ -1385,20 +1162,18 @@ namespace WinParted.UI
             {
                 _selectedFileNode = null;
                 _lblSelectedFile.Text = string.Format("Folder: {0} ({1} item(s))", node.FullPath, node.Children.Count);
-                _txtPreview.Text = "Folder selected. Double-click to open, or click 'Copy Selected to Host...' to copy this folder and its contents to Windows.";
-                UpdateExperimentalActionStates();
+                _txtPreview.Text = "Folder selected. Double-click to open, or click 'Copy Selected to Host...' to export this folder and its contents.";
                 return;
             }
 
             _selectedFileNode = node;
             _lblSelectedFile.Text = string.Format("{0} ({1})", node.FullPath, ByteFormatter.FormatBytes(node.SizeBytes));
             RenderSelectedFilePreview();
-            UpdateExperimentalActionStates();
         }
 
         private void OnEntryDoubleClick()
         {
-            if (_lvEntries.SelectedItems.Count == 0) return;
+            if (_copyInProgress || _lvEntries.SelectedItems.Count == 0) return;
             object tag = _lvEntries.SelectedItems[0].Tag;
             if (Equals(tag, ParentSentinel))
             {
@@ -1425,7 +1200,7 @@ namespace WinParted.UI
             if (_selectedFileNode == null || _disk == null || _partition == null) return;
             try
             {
-                const int PreviewCap = 131072; // 128 KB fast preview cap (full copy streams multi-GB!)
+                const int PreviewCap = 131072;
                 byte[] data = ReadOnlyFileSystemMountEngine.ReadFileBytes(_disk, _partition, _selectedFileNode, PreviewCap);
                 string notice = _selectedFileNode.SizeBytes > PreviewCap
                     ? string.Format("[Showing first {0} of {1} — use 'Copy Selected to Host...' to extract full file]\r\n\r\n",
@@ -1439,7 +1214,7 @@ namespace WinParted.UI
             }
             catch (Exception ex)
             {
-                _txtPreview.Text = "Unable to read file bytes: " + ex.Message;
+                _txtPreview.Text = "Decompression / Read Error:\r\n" + ex.Message;
             }
         }
 
@@ -1459,11 +1234,6 @@ namespace WinParted.UI
             ExportNodeInteractive(dir);
         }
 
-        /// <summary>
-        /// Prompts the user for a host save path and runs a background streaming export
-        /// (<see cref="ReadOnlyFileSystemMountEngine.ExportNodeToHost"/> in 4 MiB chunks) with
-        /// throttled M3 progress bar updates and responsive cancellation.
-        /// </summary>
         private void ExportNodeInteractive(VirtualFsNode node)
         {
             if (_copyInProgress || node == null) return;
@@ -1481,7 +1251,7 @@ namespace WinParted.UI
             }
             else
             {
-                using (var fbd = new FolderBrowserDialog { Description = string.Format("Select Windows destination folder to copy '{0}' (with subfolders & files):", node.FullPath) })
+                using (var fbd = new FolderBrowserDialog { Description = string.Format("Select Windows destination folder to copy '{0}':", node.FullPath) })
                 {
                     if (fbd.ShowDialog(this) != DialogResult.OK) return;
                     destinationPath = fbd.SelectedPath;
@@ -1492,6 +1262,8 @@ namespace WinParted.UI
             _copyCancelRequested = false;
             _btnCopySelectedToHost.Enabled = false;
             _btnCopyFolderToHost.Enabled = false;
+            UpdateNavigationButtons();
+
             _copyProgressBar.Value = 0;
             _copyProgressBar.Visible = true;
             _btnCancelCopy.Enabled = true;
@@ -1502,7 +1274,7 @@ namespace WinParted.UI
             PartitionEntry partSnap = _partition;
             DateTime lastUiTick = DateTime.MinValue;
 
-            var worker = new Thread(() =>
+            var worker = new Thread(delegate()
             {
                 int filesCopied = 0;
                 int foldersCreated = 0;
@@ -1517,7 +1289,7 @@ namespace WinParted.UI
                         partSnap,
                         node,
                         destinationPath,
-                        (done, total, currentName) =>
+                        delegate(long done, long total, string currentName)
                         {
                             DateTime now = DateTime.UtcNow;
                             if ((now - lastUiTick).TotalMilliseconds < 100 && done < total) return;
@@ -1527,7 +1299,7 @@ namespace WinParted.UI
                             {
                                 try
                                 {
-                                    BeginInvoke((MethodInvoker)(() =>
+                                    BeginInvoke((MethodInvoker)delegate
                                     {
                                         if (IsDisposed) return;
                                         int pct = total > 0 ? (int)Math.Min(1000L, Math.Max(0L, (done * 1000L) / total)) : 0;
@@ -1537,14 +1309,12 @@ namespace WinParted.UI
                                             ByteFormatter.FormatBytes(done),
                                             ByteFormatter.FormatBytes(total),
                                             pct / 10.0);
-                                    }));
+                                    });
                                 }
-                                catch
-                                {
-                                }
+                                catch { }
                             }
                         },
-                        () => _copyCancelRequested,
+                        delegate() { return _copyCancelRequested; },
                         out filesCopied,
                         out foldersCreated,
                         out bytesCopied);
@@ -1562,7 +1332,7 @@ namespace WinParted.UI
                 {
                     try
                     {
-                        BeginInvoke((MethodInvoker)(() =>
+                        BeginInvoke((MethodInvoker)delegate
                         {
                             if (IsDisposed) return;
                             _copyInProgress = false;
@@ -1570,10 +1340,11 @@ namespace WinParted.UI
                             _btnCancelCopy.Visible = false;
                             _btnCopyFolderToHost.Enabled = (_volume != null && _volume.RootNode != null);
                             _btnCopySelectedToHost.Enabled = (_lvEntries.SelectedItems.Count > 0 && (_lvEntries.SelectedItems[0].Tag is VirtualFsNode));
+                            UpdateNavigationButtons();
 
                             if (cancelled)
                             {
-                                _lblExplorerStatus.Text = "Copy to host cancelled.";
+                                _lblExplorerStatus.Text = "Copy to host cancelled (partial output cleaned up).";
                                 MessageBox.Show(this, "Copy to host was cancelled.", "Copy Cancelled", MessageBoxButtons.OK, MessageBoxIcon.Information);
                             }
                             else if (copyEx != null)
@@ -1598,261 +1369,13 @@ namespace WinParted.UI
                                         "Folder Copy Complete", MessageBoxButtons.OK, MessageBoxIcon.Information);
                                 }
                             }
-                        }));
+                        });
                     }
-                    catch
-                    {
-                    }
+                    catch { }
                 }
             });
             worker.IsBackground = true;
             worker.Start();
-        }
-
-        private void SetExperimentalWriteUiChecked(bool enabled)
-        {
-            _suppressToggleEvent = true;
-            try
-            {
-                _chkExperimentalWrite.Checked = enabled;
-                _chkExperimentalWrite.Text = enabled ? "EXPERIMENTAL WRITE: ON" : "Experimental Write: OFF";
-                ThemeManager.ApplyTheme(_experimentalPanel);
-            }
-            finally
-            {
-                _suppressToggleEvent = false;
-            }
-        }
-
-        /// <summary>
-        /// Handles the red Experimental Write Mode toggle with an explicit confirmation warning before
-        /// unlocking <c>WPRWOVL1</c> directory/file/delete operations on the mounted partition.
-        /// </summary>
-        private void OnExperimentalToggleChanged(object sender, EventArgs e)
-        {
-            if (_suppressToggleEvent || _volume == null) return;
-
-            bool wantEnable = _chkExperimentalWrite.Checked;
-            if (wantEnable)
-            {
-                var confirm = MessageBox.Show(this,
-                    "WARNING — EXPERIMENTAL FEATURE:\n\n" +
-                    "Enabling Experimental Write Mode unlocks direct file & folder writes onto this non-Microsoft partition via WinParted's overlay table (WPRWOVL1).\n\n" +
-                    "Writing to foreign partitions can risk data corruption. Only proceed if you understand the risk or are using a test disk image.\n\n" +
-                    "Enable Experimental Write Mode?",
-                    "Enable Experimental Foreign Filesystem Writes?",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning,
-                    MessageBoxDefaultButton.Button2);
-
-                if (confirm != DialogResult.Yes)
-                {
-                    SetExperimentalWriteUiChecked(false);
-                    return;
-                }
-            }
-
-            ReadOnlyFileSystemMountEngine.SetExperimentalWriteMode(_volume, wantEnable);
-            SetExperimentalWriteUiChecked(wantEnable);
-            UpdateBannerText();
-            UpdateExperimentalActionStates();
-            NotifyVolumeStateChanged();
-        }
-
-        private void UpdateExperimentalActionStates()
-        {
-            bool canWrite = (_volume != null && _volume.ExperimentalWriteEnabled);
-            bool hasSelection = (_lvEntries.SelectedItems.Count > 0 && (_lvEntries.SelectedItems[0].Tag is VirtualFsNode));
-            _btnExpWriteFile.Enabled = canWrite;
-            _btnExpWriteFolder.Enabled = canWrite;
-            _btnExpNewFolder.Enabled = canWrite;
-            _btnExpDelete.Enabled = canWrite && hasSelection;
-            ThemeManager.ApplyTheme(_experimentalPanel);
-        }
-
-        private void WriteHostFileInteractive()
-        {
-            if (_volume == null || !_volume.ExperimentalWriteEnabled) return;
-            using (var ofd = new OpenFileDialog { Title = "Select Host File to Write to Foreign Partition", Filter = "All files (*.*)|*.*" })
-            {
-                if (ofd.ShowDialog(this) != DialogResult.OK) return;
-                try
-                {
-                    VirtualFsNode targetDir = GetCurrentDirectoryNode();
-                    var created = ReadOnlyFileSystemMountEngine.WriteHostFileToVolume(_disk, _partition, _volume, targetDir, ofd.FileName);
-                    RefreshTreeKeepingPath(targetDir.FullPath);
-                    UpdateBannerText();
-                    NotifyVolumeStateChanged();
-                    string extra = _volume.OverlayUsingHostShadow && !string.IsNullOrEmpty(_volume.OverlayShadowMessage)
-                        ? ("\n\n" + _volume.OverlayShadowMessage)
-                        : string.Empty;
-                    MessageBox.Show(this, "Experimental write succeeded:\n" + created.FullPath + extra, "Experimental Write", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                }
-                catch (Exception ex)
-                {
-                    HandleWriteError(ex);
-                }
-            }
-        }
-
-        private void WriteHostFolderInteractive()
-        {
-            if (_volume == null || !_volume.ExperimentalWriteEnabled) return;
-            using (var fbd = new FolderBrowserDialog { Description = "Select Host Folder to Write to Foreign Partition (Experimental)" })
-            {
-                if (fbd.ShowDialog(this) != DialogResult.OK) return;
-                try
-                {
-                    VirtualFsNode targetDir = GetCurrentDirectoryNode();
-                    int filesWritten;
-                    int foldersWritten;
-                    var created = ReadOnlyFileSystemMountEngine.WriteHostDirectoryToVolume(_disk, _partition, _volume, targetDir, fbd.SelectedPath, out filesWritten, out foldersWritten);
-                    RefreshTreeKeepingPath(targetDir.FullPath);
-                    UpdateBannerText();
-                    NotifyVolumeStateChanged();
-                    string extra = _volume.OverlayUsingHostShadow && !string.IsNullOrEmpty(_volume.OverlayShadowMessage)
-                        ? ("\n\n" + _volume.OverlayShadowMessage)
-                        : string.Empty;
-                    MessageBox.Show(this,
-                        string.Format("Experimental folder write succeeded:\n{0}\n\nFolders: {1}, Files: {2}{3}", created.FullPath, foldersWritten, filesWritten, extra),
-                        "Experimental Write", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                }
-                catch (Exception ex)
-                {
-                    HandleWriteError(ex);
-                }
-            }
-        }
-
-        private void CreateDirectoryInteractive()
-        {
-            if (_volume == null || !_volume.ExperimentalWriteEnabled) return;
-            string name = PromptSimpleInput("Create Folder (Experimental RW)", "Folder name:");
-            if (string.IsNullOrEmpty(name)) return;
-            try
-            {
-                VirtualFsNode targetDir = GetCurrentDirectoryNode();
-                var created = ReadOnlyFileSystemMountEngine.CreateDirectoryOnVolume(_disk, _partition, _volume, targetDir, name);
-                RefreshTreeKeepingPath(targetDir.FullPath);
-                UpdateBannerText();
-                NotifyVolumeStateChanged();
-                _lblSelectedFile.Text = "Created folder: " + created.FullPath;
-            }
-            catch (Exception ex)
-            {
-                HandleWriteError(ex);
-            }
-        }
-
-        private void DeleteSelectedInteractive()
-        {
-            if (_volume == null || !_volume.ExperimentalWriteEnabled || _lvEntries.SelectedItems.Count == 0) return;
-            var node = _lvEntries.SelectedItems[0].Tag as VirtualFsNode;
-            if (node == null || node.FullPath == "/") return;
-
-            var dr = MessageBox.Show(this,
-                string.Format("Permanently record deletion of '{0}' in Experimental Write overlay?", node.FullPath),
-                "Delete Entry (Experimental RW)", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
-            if (dr != DialogResult.Yes) return;
-
-            try
-            {
-                string curDirPath = GetCurrentDirectoryNode().FullPath;
-                ReadOnlyFileSystemMountEngine.DeleteNodeFromVolume(_disk, _partition, _volume, node);
-                RefreshTreeKeepingPath(curDirPath);
-                UpdateBannerText();
-                NotifyVolumeStateChanged();
-            }
-            catch (Exception ex)
-            {
-                HandleWriteError(ex);
-            }
-        }
-
-        private void RefreshTreeKeepingPath(string targetDirPath)
-        {
-            _isSearchActive = false;
-            _btnClearSearch.Enabled = false;
-            PopulateDirectoryTree();
-            TreeNode tn = FindTreeNodeByPath(_treeDirs.Nodes, targetDirPath);
-            if (tn != null) _treeDirs.SelectedNode = tn;
-            OnDirectorySelected();
-        }
-
-        private void HandleWriteError(Exception ex)
-        {
-            if (ex is UnauthorizedAccessException && _disk != null && !_disk.IsVirtualImage && !Win32DiskInterop.IsAdministrator())
-            {
-                var dr = MessageBox.Show(this,
-                    "Writing to a physical disk partition requires Administrator privileges.\n\nRestart WinParted as Administrator?",
-                    "Administrator Required", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
-                if (dr == DialogResult.Yes && Win32DiskInterop.RelaunchAsAdministrator())
-                    Application.Exit();
-                return;
-            }
-            MessageBox.Show(this, "Experimental write failed:\n" + ex.Message, "Experimental Write Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
-
-        private string PromptSimpleInput(string title, string prompt)
-        {
-            using (var dlg = new Form
-            {
-                Text = title,
-                Size = new Size(ThemeManager.F377, ThemeManager.F233),
-                MinimumSize = new Size(ThemeManager.F377, ThemeManager.F233),
-                FormBorderStyle = FormBorderStyle.FixedDialog,
-                StartPosition = FormStartPosition.CenterParent,
-                MaximizeBox = false,
-                MinimizeBox = false,
-                Font = new Font("Segoe UI", 9f)
-            })
-            {
-                var root = new Panel { Dock = DockStyle.Fill, Padding = new Padding(ThemeManager.F21) };
-                dlg.Controls.Add(root);
-
-                var btnFlow = new FlowLayoutPanel
-                {
-                    Dock = DockStyle.Bottom,
-                    Height = ThemeManager.F55,
-                    FlowDirection = FlowDirection.RightToLeft,
-                    Padding = new Padding(0, ThemeManager.F8, 0, ThemeManager.F8)
-                };
-                var btnCancel = new Button
-                {
-                    Text = "Cancel",
-                    DialogResult = DialogResult.Cancel,
-                    Size = new Size(ThemeManager.F89, ThemeManager.F34),
-                    Margin = new Padding(ThemeManager.F8, 0, 0, 0)
-                };
-                var btnOk = new Button
-                {
-                    Text = "Create",
-                    DialogResult = DialogResult.OK,
-                    Size = new Size(110, ThemeManager.F34),
-                    Margin = new Padding(0),
-                    Tag = "DangerButton"
-                };
-                btnFlow.Controls.Add(btnCancel);
-                btnFlow.Controls.Add(btnOk);
-
-                var content = new FlowLayoutPanel
-                {
-                    Dock = DockStyle.Fill,
-                    FlowDirection = FlowDirection.TopDown,
-                    WrapContents = false
-                };
-                var lbl = new Label { Text = prompt, AutoSize = true, MaximumSize = new Size(320, 0), Margin = new Padding(0, 0, 0, ThemeManager.F8) };
-                var txt = new TextBox { Width = 320, Margin = new Padding(0, 0, 0, ThemeManager.F8) };
-                content.Controls.Add(lbl);
-                content.Controls.Add(txt);
-
-                root.Controls.Add(content);
-                root.Controls.Add(btnFlow);
-                dlg.AcceptButton = btnOk;
-                dlg.CancelButton = btnCancel;
-                ThemeManager.ApplyTheme(dlg);
-                return dlg.ShowDialog(this) == DialogResult.OK ? txt.Text.Trim() : null;
-            }
         }
 
         private TreeNode FindTreeNodeByTag(TreeNodeCollection nodes, VirtualFsNode target)
