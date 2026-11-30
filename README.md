@@ -31,7 +31,7 @@ See [**ARCHITECTURE.md**](ARCHITECTURE.md) for the full code layout, subsystem d
 
 ## Downloads & Releases
 
-Compiled executables are **not** stored in the Git source tree. Pre-built release binaries (`WinParted-x64.exe`, `WinParted-x86.exe`, `WinParted.exe`) are distributed exclusively on the GitHub **Releases** page, or you can compile them locally from source using `build.ps1`.
+Pre-built release binaries (`WinParted-x64.exe`, `WinParted-x86.exe`, `WinParted.exe`) are distributed exclusively on the GitHub **Releases** page, or you can compile them locally from source using `build.ps1`.
 
 ## Dependencies & System Requirements
 
@@ -45,7 +45,7 @@ Compiled executables are **not** stored in the Git source tree. Pre-built releas
 
 ### Windows XP 32-bit (SP2 / SP3, NT 5.1)
 - **Target Branch & Binary**: Use **`WinParted-XP-x86.exe`** (or `WinParted-x86.exe`) built from the **`Windows-XP-32bit`** branch, kept together with **`WinParted-XP-x86.exe.config`** (`src/app.config` on that branch).
-- **Runtime**: **.NET Framework 3.5 SP1** (provides CLR `v2.0.50727` and `System.Core.dll` 3.5; `.NET Framework 4.0` Client Profile/Extended on XP SP3 is also supported by `app.config`). Windows Installer 3.1 + XP SP2 or SP3 is required for `.NET 3.5 SP1`.
+- **Runtime**: **.NET Framework 3.5 SP1** (provides CLR `v2.0.50727` and `System.Core.dll` 3.5; `.NET Framework 4.0` Client Profile/Extended on XP SP3 is also supported by `app.config`). Windows Installer 3.1 + XPP3 is required for `.NET 3.5 SP1`.
 - **Built-in OS Utilities**: `diskpart.exe` (legacy MBR layout creation/assignment) and `format.com` (NTFS / FAT32 <= 32 GiB / FAT16). When XP's `diskpart.exe` lacks `format`, `shrink`, `convert gpt`, `set id=... override`, or removable USB support, WinParted invokes `format.com` or falls back automatically to direct raw sector & userspace GPT/filesystem writes.
 - **Optional Windows XP Updates**: Installing **KB955704** (Microsoft exFAT file system driver update for Windows XP) enables native OS mounting and `format.com /FS:EXFAT` for exFAT volumes; without KB955704, WinParted still inspects and formats exFAT headers in userspace.
 - **Privileges**: Run from a Windows XP **Administrator** account for raw physical disk access and partitioning.
