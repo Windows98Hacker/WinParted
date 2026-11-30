@@ -42,6 +42,7 @@
     <Compile Include="src\Core\WalMoveJournal.cs" />
     <Compile Include="src\Core\ExFatResizer.cs" />
     <Compile Include="src\Core\FatResizer.cs" />
+    <Compile Include="src\Core\NtfsFormatter.cs" />
     <Compile Include="src\Core\RawDiskEngine.cs" />
     <Compile Include="src\Core\ReadOnlyFileSystemMountEngine.cs" />
     <Compile Include="src\Core\OperationQueueManager.cs" />

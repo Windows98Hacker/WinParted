@@ -206,11 +206,6 @@ namespace WinParted.Models
             {
                 case FileSystemType.NTFS:
                 case FileSystemType.WindowsRecovery:
-                    if (isUnattachedVirtualImage)
-                    {
-                        reason = "NTFS formatting requires the native Windows NTFS driver (fmifs.dll / VDS). Attach this image as a loopback VHD (Admin) or choose exFAT, FAT32, FAT16, or Ext4.";
-                        return false;
-                    }
                     return true;
 
                 case FileSystemType.ReFS:
@@ -269,7 +264,6 @@ namespace WinParted.Models
                 FileSystemType.Ext2,
                 FileSystemType.LinuxSwap,
                 FileSystemType.EfiSystem,
-                FileSystemType.MicrosoftReserved,
                 FileSystemType.ReFS,
                 FileSystemType.RAW
             };
@@ -278,8 +272,6 @@ namespace WinParted.Models
             for (int i = 0; i < candidates.Length; i++)
             {
                 FileSystemType fs = candidates[i];
-                if (fs == FileSystemType.MicrosoftReserved && tableStyle != PartitionTableStyle.GPT)
-                    continue;
                 string dummy;
                 if (CanFormat(fs, isUnattachedVirtualImage, out dummy))
                     allowed.Add(fs);

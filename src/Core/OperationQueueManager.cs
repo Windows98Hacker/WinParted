@@ -432,6 +432,11 @@ namespace WinParted.Core
                 if (lengthBytes < 4L * 1048576L)
                     throw new InvalidOperationException("Ext2/3/4 partition size must be at least 4 MiB.");
             }
+            else if (fs == FileSystemType.NTFS || fs == FileSystemType.WindowsRecovery)
+            {
+                if (lengthBytes < 4L * 1048576L)
+                    throw new InvalidOperationException("NTFS partition size must be at least 4 MiB.");
+            }
         }
 
         private void TryCoalescePriorMoveWithFormat(PendingOperation formatOp)

@@ -110,12 +110,18 @@ namespace WinParted.Core
             string img512 = Path.Combine(root, "s1_gpt_512.img");
             string img4k = Path.Combine(root, "s1_gpt_4kn.img");
 
+            var virtFsOpts = FileSystemCapabilities.GetFormattableFileSystems(true, PartitionTableStyle.GPT);
+            var physFsOpts = FileSystemCapabilities.GetFormattableFileSystems(false, PartitionTableStyle.GPT);
+            AssertTrue(virtFsOpts.Contains(FileSystemType.NTFS) && virtFsOpts[0] == FileSystemType.NTFS, "Virtual Format-to menu must include NTFS first");
+            AssertTrue(physFsOpts.Contains(FileSystemType.NTFS) && physFsOpts[0] == FileSystemType.NTFS, "Physical Format-to menu must include NTFS first");
+            AssertTrue(!virtFsOpts.Contains(FileSystemType.MicrosoftReserved) && !physFsOpts.Contains(FileSystemType.MicrosoftReserved), "Format-to menu must not list msftres");
+
             DiskInfo d512 = RawDiskEngine.CreateBlankVirtualDisk(img512, 32 * MiB, PartitionTableStyle.GPT, 512);
             d512.DiskNumber = 101;
             AssertEqual(32, d512.GetGptEntryArraySectors(), "512n GPT entry array sectors");
             AssertEqual(34L, d512.GptFirstUsableLba, "512n GPT FirstUsableLba");
 
-            DiskInfo d4k = RawDiskEngine.CreateBlankVirtualDisk(img4k, 48 * MiB, PartitionTableStyle.GPT, 4096);
+            DiskInfo d4k = RawDiskEngine.CreateBlankVirtualDisk(img4k, 64 * MiB, PartitionTableStyle.GPT, 4096);
             d4k.DiskNumber = 102;
             AssertEqual(4, d4k.GetGptEntryArraySectors(), "4Kn GPT entry array sectors");
             AssertEqual(6L, d4k.GptFirstUsableLba, "4Kn GPT FirstUsableLba");
@@ -124,6 +130,16 @@ namespace WinParted.Core
             var qm = new OperationQueueManager();
             qm.SetBaselineDisks(null, new[] { d512, d4k });
 
+            qm.Enqueue(new PendingOperation
+            {
+                Type = OperationType.CreatePartition,
+                TargetDiskNumber = 101,
+                StartOffset = 1 * MiB,
+                Length = 20 * MiB,
+                NewFileSystem = FileSystemType.NTFS,
+                NewLabel = "WinData512",
+                Summary = "Create 512n NTFS"
+            });
             qm.Enqueue(new PendingOperation
             {
                 Type = OperationType.CreatePartition,
@@ -144,18 +160,36 @@ namespace WinParted.Core
                 NewLabel = "ext4_4kn",
                 Summary = "Create 4Kn Ext4"
             });
+            qm.Enqueue(new PendingOperation
+            {
+                Type = OperationType.CreatePartition,
+                TargetDiskNumber = 102,
+                StartOffset = 41 * MiB,
+                Length = 16 * MiB,
+                NewFileSystem = FileSystemType.NTFS,
+                NewLabel = "WinData4Kn",
+                Summary = "Create 4Kn NTFS"
+            });
             qm.ApplyAll();
+
+            DiskInfo reloaded512 = RawDiskEngine.LoadVirtualDisk(img512, 101, 512);
+            AssertEqual(FileSystemType.NTFS, reloaded512.Partitions[0].FileSystem, "512n NTFS detected");
+            AssertEqual("WinData512", reloaded512.Partitions[0].Label, "512n NTFS MFT #3 $Volume label");
+            string chkNtfs512;
+            AssertTrue(RawDiskEngine.CheckPartitionIntegrity(reloaded512, reloaded512.Partitions[0], false, null, null, out chkNtfs512), "512n NTFS check: " + chkNtfs512);
 
             DiskInfo reloaded4k = RawDiskEngine.LoadVirtualDisk(img4k, 102, 4096);
             AssertEqual(4096, reloaded4k.LogicalSectorSize, "Reloaded 4Kn sector size");
-            AssertEqual(2, reloaded4k.Partitions.Count, "Reloaded 4Kn partition count");
+            AssertEqual(3, reloaded4k.Partitions.Count, "Reloaded 4Kn partition count");
 
             string gptReport;
             AssertTrue(RawDiskEngine.VerifyDiskPartitionTableIntegrity(reloaded4k, out gptReport), "4Kn GPT integrity: " + gptReport);
 
-            string chkExfat, chkExt4;
+            string chkExfat, chkExt4, chkNtfs4k;
             AssertTrue(RawDiskEngine.CheckPartitionIntegrity(reloaded4k, reloaded4k.Partitions[0], false, null, null, out chkExfat), "4Kn exFAT check: " + chkExfat);
             AssertTrue(RawDiskEngine.CheckPartitionIntegrity(reloaded4k, reloaded4k.Partitions[1], false, null, null, out chkExt4), "4Kn Ext4 check: " + chkExt4);
+            AssertEqual("WinData4Kn", reloaded4k.Partitions[2].Label, "4Kn NTFS MFT #3 $Volume label");
+            AssertTrue(RawDiskEngine.CheckPartitionIntegrity(reloaded4k, reloaded4k.Partitions[2], false, null, null, out chkNtfs4k), "4Kn NTFS check: " + chkNtfs4k);
 
             // Corrupt Primary GPT Header at LBA 1 (byte offset 4096 on 4Kn!)
             byte[] badHeader = new byte[4096];
@@ -166,9 +200,10 @@ namespace WinParted.Core
             RawDiskEngine.RecoverGptFromBackup(reloaded4k);
             DiskInfo recovered4k = RawDiskEngine.LoadVirtualDisk(img4k, 102, 4096);
             AssertTrue(RawDiskEngine.VerifyDiskPartitionTableIntegrity(recovered4k, out gptReport), "Recovered 4Kn GPT integrity: " + gptReport);
-            AssertEqual(2, recovered4k.Partitions.Count, "Recovered 4Kn partition count");
+            AssertEqual(3, recovered4k.Partitions.Count, "Recovered 4Kn partition count");
             AssertEqual("EXFAT4KN", recovered4k.Partitions[0].Label, "Recovered 4Kn exFAT label");
             AssertEqual("ext4_4kn", recovered4k.Partitions[1].Label, "Recovered 4Kn Ext4 label");
+            AssertEqual("WinData4Kn", recovered4k.Partitions[2].Label, "Recovered 4Kn NTFS label");
         }
 
         // =========================================================================

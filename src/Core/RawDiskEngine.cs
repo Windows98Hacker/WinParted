@@ -1165,6 +1165,7 @@ namespace WinParted.Core
                     : FileSystemType.NTFS;
                 ulong serial = BitConverter.ToUInt64(data, 0x48);
                 part.UUID = serial.ToString("X16");
+                NtfsFormatter.TryReadNtfsVolumeLabel(disk, part, data);
                 return;
             }
 
@@ -1684,6 +1685,11 @@ namespace WinParted.Core
 
             switch (part.FileSystem)
             {
+                case FileSystemType.NTFS:
+                case FileSystemType.WindowsRecovery:
+                    NtfsFormatter.FormatNtfsVolume(disk, part);
+                    return;
+
                 case FileSystemType.exFAT:
                     WriteExFatStructures(disk, part);
                     return;
@@ -1707,6 +1713,7 @@ namespace WinParted.Core
                     WriteSpecLinuxSwap(disk, part, sec);
                     return;
 
+                case FileSystemType.MicrosoftReserved:
                 case FileSystemType.RAW:
                     int clearLen = (int)Math.Min(131072L, part.PartitionLength);
                     clearLen = (clearLen / sec) * sec;
@@ -3194,13 +3201,7 @@ namespace WinParted.Core
 
                     case FileSystemType.NTFS:
                     case FileSystemType.WindowsRecovery:
-                        byte[] ntfsBs = ReadBytes(disk, part.StartingOffset, Math.Max(512, disk.LogicalSectorSize));
-                        if (!MatchesAscii(ntfsBs, 3, "NTFS    ") || ntfsBs[510] != 0x55 || ntfsBs[511] != 0xAA)
-                        {
-                            report = "Invalid NTFS boot sector signature.";
-                            return false;
-                        }
-                        report = "NTFS boot sector BPB verified (attach VHD or run elevated on mounted volume for full MFT/$Bitmap chkdsk).";
+                        NtfsFormatter.VerifyNtfsVolumeIntegrity(disk, part, out report);
                         return true;
 
                     default:
@@ -3863,6 +3864,7 @@ namespace WinParted.Core
             {
                 case FileSystemType.NTFS:
                 case FileSystemType.WindowsRecovery:
+                    return "Native Windows fmifs.dll FormatEx on physical/loopback drives + spec-compliant NTFS 3.1 ($MFT, $MFTMirr, $LogFile, $Secure, $UpCase) on virtual images.";
                 case FileSystemType.ReFS:
                     return "Formatted via native Windows fmifs.dll FormatEx (physical disks & attached loopback VHDs).";
                 case FileSystemType.FAT32:
