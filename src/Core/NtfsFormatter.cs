@@ -1132,10 +1132,8 @@ namespace WinParted.Core
         private static ulong GenerateSerial64()
         {
             byte[] b = new byte[8];
-            using (var rng = new RNGCryptoServiceProvider())
-            {
-                rng.GetBytes(b);
-            }
+            var rng = new RNGCryptoServiceProvider();
+            rng.GetBytes(b);
             ulong v = BitConverter.ToUInt64(b, 0);
             return v != 0UL ? v : 0x57504E5446533331UL;
         }

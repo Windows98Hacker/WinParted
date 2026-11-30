@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
@@ -108,6 +109,59 @@ namespace WinParted.Interop
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool FlushFileBuffers(SafeFileHandle hFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool IsWow64Process(IntPtr hProcess, out bool wow64Process);
+
+        public static bool IsWindowsVistaOrNewer
+        {
+            get
+            {
+                return Environment.OSVersion.Platform == PlatformID.Win32NT &&
+                       Environment.OSVersion.Version.Major >= 6;
+            }
+        }
+
+        public static bool IsWindows7OrNewer
+        {
+            get
+            {
+                if (Environment.OSVersion.Platform != PlatformID.Win32NT) return false;
+                Version v = Environment.OSVersion.Version;
+                return v.Major > 6 || (v.Major == 6 && v.Minor >= 1);
+            }
+        }
+
+        public static bool Is64BitOperatingSystem
+        {
+            get
+            {
+                if (IntPtr.Size == 8) return true;
+                try
+                {
+                    bool isWow64;
+                    if (IsWow64Process(Process.GetCurrentProcess().Handle, out isWow64))
+                        return isWow64;
+                }
+                catch
+                {
+                }
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// .NET 3.5 / Windows XP-compatible equivalent of <c>FileStream.Flush(true)</c>:
+        /// flushes managed buffers and issues a Win32 <c>FlushFileBuffers</c> barrier to disk.
+        /// </summary>
+        public static void FlushFileStreamToDisk(FileStream fs)
+        {
+            if (fs == null) return;
+            fs.Flush();
+            SafeFileHandle h = fs.SafeFileHandle;
+            if (h != null && !h.IsInvalid && !h.IsClosed)
+                FlushFileBuffers(h);
+        }
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr FindFirstVolume(StringBuilder lpszVolumeName, uint cchBufferLength);
@@ -330,7 +384,7 @@ namespace WinParted.Interop
         public static string GetArchitectureBadge()
         {
             string proc = IntPtr.Size == 8 ? "64-bit x64" : "32-bit x86";
-            string os = Environment.Is64BitOperatingSystem ? "Win64" : "Win32";
+            string os = Is64BitOperatingSystem ? "Win64" : "Win32";
             string priv = IsAdministrator() ? "Admin" : "Standard User";
             return string.Format("{0} ({1}) | {2}", proc, os, priv);
         }
@@ -363,23 +417,43 @@ namespace WinParted.Interop
         public static List<string> QueryLockingProcessesForVolume(string driveOrMountPath)
         {
             var results = new List<string>();
-            if (string.IsNullOrEmpty(driveOrMountPath))
+            if (string.IsNullOrEmpty(driveOrMountPath) || !IsWindowsVistaOrNewer)
                 return results;
 
             string resource = driveOrMountPath.Trim();
             if (resource.Length == 2 && resource[1] == ':')
                 resource = resource + "\\";
 
+            try
+            {
+                QueryLockingProcessesRestartManager(resource, results);
+            }
+            catch (DllNotFoundException)
+            {
+            }
+            catch (EntryPointNotFoundException)
+            {
+            }
+            catch
+            {
+            }
+
+            return results;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void QueryLockingProcessesRestartManager(string resource, List<string> results)
+        {
             uint sessionHandle;
             StringBuilder sessionKey = new StringBuilder(64);
             if (RmStartSession(out sessionHandle, 0, sessionKey) != 0)
-                return results;
+                return;
 
             try
             {
                 string[] resources = new string[] { resource };
                 if (RmRegisterResources(sessionHandle, 1u, resources, 0u, IntPtr.Zero, 0u, null) != 0)
-                    return results;
+                    return;
 
                 uint procInfoNeeded = 0;
                 uint procInfoCount = 0;
@@ -404,15 +478,10 @@ namespace WinParted.Interop
                     }
                 }
             }
-            catch
-            {
-            }
             finally
             {
                 RmEndSession(sessionHandle);
             }
-
-            return results;
         }
 
         public static bool TryGetDiskExtentForPath(string fileOrDirPath, out int diskNumber, out long partitionStartOffset)
@@ -2307,11 +2376,45 @@ namespace WinParted.Interop
                 errorMessage = "Virtual disk file not found.";
                 return false;
             }
+            if (!IsWindows7OrNewer)
+            {
+                errorMessage = "VHD/VHDX OS loopback attach requires Windows 7 or newer (virtdisk.dll). You can still open and edit .img and Fixed .vhd files directly.";
+                return false;
+            }
             if (!IsAdministrator())
             {
                 errorMessage = "Administrator privileges are required to attach VHD/VHDX loopback disks via virtdisk.dll.";
                 return false;
             }
+
+            try
+            {
+                return AttachVirtualDiskLoopbackNative(imagePath, readOnly, suppressDriveLetters, out physicalDrivePath, out diskNumber, out errorMessage);
+            }
+            catch (DllNotFoundException)
+            {
+                errorMessage = "virtdisk.dll is not available on this Windows version (requires Windows 7 or newer).";
+                return false;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                errorMessage = "Required virtdisk.dll entry points are not available on this Windows version.";
+                return false;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool AttachVirtualDiskLoopbackNative(
+            string imagePath,
+            bool readOnly,
+            bool suppressDriveLetters,
+            out string physicalDrivePath,
+            out int diskNumber,
+            out string errorMessage)
+        {
+            physicalDrivePath = string.Empty;
+            diskNumber = -1;
+            errorMessage = string.Empty;
 
             string ext = (Path.GetExtension(imagePath) ?? string.Empty).ToLowerInvariant();
             VIRTUAL_STORAGE_TYPE vst = new VIRTUAL_STORAGE_TYPE
@@ -2379,11 +2482,37 @@ namespace WinParted.Interop
                 errorMessage = "Virtual disk file not found.";
                 return false;
             }
+            if (!IsWindows7OrNewer)
+            {
+                errorMessage = "VHD/VHDX OS loopback detach requires Windows 7 or newer (virtdisk.dll).";
+                return false;
+            }
             if (!IsAdministrator())
             {
                 errorMessage = "Administrator privileges are required to detach VHD/VHDX loopback disks.";
                 return false;
             }
+
+            try
+            {
+                return DetachVirtualDiskLoopbackNative(imagePath, out errorMessage);
+            }
+            catch (DllNotFoundException)
+            {
+                errorMessage = "virtdisk.dll is not available on this Windows version (requires Windows 7 or newer).";
+                return false;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                errorMessage = "Required virtdisk.dll entry points are not available on this Windows version.";
+                return false;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool DetachVirtualDiskLoopbackNative(string imagePath, out string errorMessage)
+        {
+            errorMessage = string.Empty;
 
             string ext = (Path.GetExtension(imagePath) ?? string.Empty).ToLowerInvariant();
             VIRTUAL_STORAGE_TYPE vst = new VIRTUAL_STORAGE_TYPE
@@ -2530,7 +2659,7 @@ namespace WinParted.Interop
             if ((attrs & GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY) != 0) flags.Add("readonly");
             if ((attrs & GPT_BASIC_DATA_ATTRIBUTE_HIDDEN) != 0) flags.Add("hidden");
             if ((attrs & GPT_BASIC_DATA_ATTRIBUTE_NO_DRIVE_LETTER) != 0) flags.Add("no_automount");
-            return string.Join(", ", flags);
+            return string.Join(", ", flags.ToArray());
         }
 
         private static string ReadAsciiZ(byte[] buf, int offset)

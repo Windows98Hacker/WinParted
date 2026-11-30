@@ -653,7 +653,7 @@ namespace WinParted.Core
                                 fs.Seek(off, SeekOrigin.Begin);
                                 fs.Write(data, 0, data.Length);
                             },
-                            delegate() { fs.Flush(true); },
+                            delegate() { WinParted.Interop.Win32DiskInterop.FlushFileStreamToDisk(fs); },
                             onPercent);
                     }
 

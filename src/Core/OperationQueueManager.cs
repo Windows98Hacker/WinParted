@@ -48,8 +48,8 @@ namespace WinParted.Core
         private volatile bool _cancelCurrentMidOp;
         private volatile bool _canCancelCurrentMidOp;
 
-        public IReadOnlyList<DiskInfo> BaselineDisks { get { return _baselineDisks; } }
-        public IReadOnlyList<PendingOperation> Queue { get { return _queue; } }
+        public System.Collections.ObjectModel.ReadOnlyCollection<DiskInfo> BaselineDisks { get { return _baselineDisks.AsReadOnly(); } }
+        public System.Collections.ObjectModel.ReadOnlyCollection<PendingOperation> Queue { get { return _queue.AsReadOnly(); } }
         public int PendingCount { get { return _queue.Count; } }
 
         public bool StopAfterCurrentRequested { get { return _stopAfterCurrentOp; } }
@@ -1618,7 +1618,7 @@ namespace WinParted.Core
                                 fsStream.Seek(off, SeekOrigin.Begin);
                                 fsStream.Write(data, 0, data.Length);
                             },
-                            delegate() { fsStream.Flush(true); },
+                            delegate() { Win32DiskInterop.FlushFileStreamToDisk(fsStream); },
                             delegate(int pct)
                             {
                                 ReportProgress(progressCallback, detailedProgress, opIndex, totalOps, op.Summary,

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using WinParted.Core;
@@ -63,11 +64,20 @@ namespace WinParted
                 }
             }
 
-            try { SetProcessDPIAware(); } catch { }
+            if (Win32DiskInterop.IsWindowsVistaOrNewer)
+            {
+                try { TrySetProcessDpiAwareNative(); } catch { }
+            }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new MainForm());
             return 0;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void TrySetProcessDpiAwareNative()
+        {
+            SetProcessDPIAware();
         }
 
         /// <summary>
@@ -83,7 +93,7 @@ namespace WinParted
             {
                 Console.WriteLine("=== WinParted Hardened Engine Self-Test ===");
                 Console.WriteLine("Process Architecture: {0}-bit (IntPtr.Size={1})", IntPtr.Size * 8, IntPtr.Size);
-                Console.WriteLine("OS 64-bit: {0} | Badge: {1}", Environment.Is64BitOperatingSystem, Win32DiskInterop.GetArchitectureBadge());
+                Console.WriteLine("OS 64-bit: {0} | Badge: {1}", Win32DiskInterop.Is64BitOperatingSystem, Win32DiskInterop.GetArchitectureBadge());
 
                 // 1. Live Physical Drive Discovery
                 var physical = Win32DiskInterop.EnumeratePhysicalDisks();

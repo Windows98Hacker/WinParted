@@ -1019,7 +1019,7 @@ namespace WinParted.Core
                                         fs.Seek(off, SeekOrigin.Begin);
                                         fs.Write(data, 0, data.Length);
                                     },
-                                    delegate() { fs.Flush(true); },
+                                    delegate() { Win32DiskInterop.FlushFileStreamToDisk(fs); },
                                     null,
                                     delegate(int batchIdx, WalCrashInjectionPoint pt)
                                     {
@@ -2161,12 +2161,12 @@ namespace WinParted.Core
             byte[] rootDir = new byte[blockSize];
             WriteTestExt4DirBlock(rootDir, 2u, csumSeed, new[]
             {
-                Tuple.Create(2u, (byte)2, "."),
-                Tuple.Create(2u, (byte)2, ".."),
-                Tuple.Create(11u, (byte)2, "lost+found"),
-                Tuple.Create(g1InoNum, (byte)1, "group1_large.bin"),
-                Tuple.Create(spInoNum, (byte)1, "sparse_unwritten.bin"),
-                Tuple.Create(inlInoNum, (byte)1, "inline_note.txt")
+                new Ext4TestDirEntry(2u, 2, "."),
+                new Ext4TestDirEntry(2u, 2, ".."),
+                new Ext4TestDirEntry(11u, 2, "lost+found"),
+                new Ext4TestDirEntry(g1InoNum, 1, "group1_large.bin"),
+                new Ext4TestDirEntry(spInoNum, 1, "sparse_unwritten.bin"),
+                new Ext4TestDirEntry(inlInoNum, 1, "inline_note.txt")
             });
             RawDiskEngine.WriteBytes(disk, part.StartingOffset + (long)rootDirBlk * blockSize, rootDir);
 
@@ -2225,19 +2225,35 @@ namespace WinParted.Core
             BitConverter.GetBytes(gdCrc).CopyTo(gdt, dOff + 0x1E);
         }
 
-        private static void WriteTestExt4DirBlock(byte[] buf, uint dirIno, uint csumSeed, Tuple<uint, byte, string>[] entries)
+        private delegate void PutBtrfsItemDelegate(int idx, ulong objId, byte kType, ulong kOff, byte[] payload);
+
+        private struct Ext4TestDirEntry
+        {
+            public readonly uint Inode;
+            public readonly byte FileType;
+            public readonly string Name;
+
+            public Ext4TestDirEntry(uint inode, byte fileType, string name)
+            {
+                Inode = inode;
+                FileType = fileType;
+                Name = name;
+            }
+        }
+
+        private static void WriteTestExt4DirBlock(byte[] buf, uint dirIno, uint csumSeed, Ext4TestDirEntry[] entries)
         {
             int limit = buf.Length - 12;
             int pos = 0;
             for (int i = 0; i < entries.Length; i++)
             {
-                byte[] nb = Encoding.UTF8.GetBytes(entries[i].Item3);
+                byte[] nb = Encoding.UTF8.GetBytes(entries[i].Name);
                 int minRec = ((8 + nb.Length + 3) / 4) * 4;
                 ushort recLen = (i == entries.Length - 1) ? (ushort)(limit - pos) : (ushort)minRec;
-                BitConverter.GetBytes(entries[i].Item1).CopyTo(buf, pos + 0);
+                BitConverter.GetBytes(entries[i].Inode).CopyTo(buf, pos + 0);
                 BitConverter.GetBytes(recLen).CopyTo(buf, pos + 4);
                 buf[pos + 6] = (byte)nb.Length;
-                buf[pos + 7] = entries[i].Item2;
+                buf[pos + 7] = entries[i].FileType;
                 Buffer.BlockCopy(nb, 0, buf, pos + 8, nb.Length);
                 pos += recLen;
             }
@@ -2784,7 +2800,7 @@ namespace WinParted.Core
             fsLeaf[0x64] = 0;
 
             int tailCursor = nodeSize;
-            Action<int, ulong, byte, ulong, byte[]> putBtrfsItem = delegate(int idx, ulong objId, byte kType, ulong kOff, byte[] payload)
+            PutBtrfsItemDelegate putBtrfsItem = delegate(int idx, ulong objId, byte kType, ulong kOff, byte[] payload)
             {
                 tailCursor -= payload.Length;
                 Buffer.BlockCopy(payload, 0, fsLeaf, tailCursor, payload.Length);

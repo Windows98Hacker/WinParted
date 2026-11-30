@@ -213,7 +213,7 @@ namespace WinParted.Core
             using (var fs = new FileStream(disk.BackingFilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
             {
                 EnsureFixedVhdFooterPreserved(fs, disk.TotalSizeBytes, disk.FixedVhdFooterBytes);
-                fs.Flush(true);
+                WinParted.Interop.Win32DiskInterop.FlushFileStreamToDisk(fs);
             }
         }
 
@@ -232,7 +232,7 @@ namespace WinParted.Core
                 fs.SetLength(alignedPayload + VHD_FOOTER_SIZE);
                 fs.Seek(alignedPayload, SeekOrigin.Begin);
                 fs.Write(footer, 0, VHD_FOOTER_SIZE);
-                fs.Flush(true);
+                WinParted.Interop.Win32DiskInterop.FlushFileStreamToDisk(fs);
             }
             return footer;
         }

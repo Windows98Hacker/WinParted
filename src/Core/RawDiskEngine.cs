@@ -131,7 +131,7 @@ namespace WinParted.Core
                 {
                     fs.Seek(offset, SeekOrigin.Begin);
                     fs.Write(data, 0, data.Length);
-                    fs.Flush(true);
+                    Win32DiskInterop.FlushFileStreamToDisk(fs);
                 }
                 if (disk.VhdFormat == VhdContainerFormat.FixedVhd)
                     VhdContainerHelper.EnsureFixedVhdFooterPreserved(disk);
@@ -936,7 +936,7 @@ namespace WinParted.Core
                             fs.Seek(off, SeekOrigin.Begin);
                             fs.Write(data, 0, data.Length);
                         },
-                        delegate() { fs.Flush(true); });
+                        delegate() { Win32DiskInterop.FlushFileStreamToDisk(fs); });
                 }
 
                 if (disk.VhdFormat == VhdContainerFormat.FixedVhd)
@@ -3526,7 +3526,7 @@ namespace WinParted.Core
                         copied += chunk.Length;
                         if (progressCallback != null) progressCallback(copied, length);
                     }
-                    destFs.Flush(true);
+                    Win32DiskInterop.FlushFileStreamToDisk(destFs);
                 }
                 if (destDisk.VhdFormat == VhdContainerFormat.FixedVhd)
                     VhdContainerHelper.EnsureFixedVhdFooterPreserved(destDisk);
@@ -3598,7 +3598,7 @@ namespace WinParted.Core
                                 fs.Seek(off, SeekOrigin.Begin);
                                 fs.Write(data, 0, data.Length);
                             },
-                            delegate() { fs.Flush(true); },
+                            delegate() { Win32DiskInterop.FlushFileStreamToDisk(fs); },
                             delegate(int pct)
                             {
                                 if (progressCallback != null)
@@ -3614,7 +3614,7 @@ namespace WinParted.Core
                             {
                                 fs.Seek(oldOffset, SeekOrigin.Begin);
                                 fs.Write(new byte[(int)clearBytes], 0, (int)clearBytes);
-                                fs.Flush(true);
+                                Win32DiskInterop.FlushFileStreamToDisk(fs);
                             }
                         }
                     }
@@ -3694,7 +3694,7 @@ namespace WinParted.Core
                         written += n;
                         if (progressCallback != null) progressCallback(written, length);
                     }
-                    fs.Flush(true);
+                    Win32DiskInterop.FlushFileStreamToDisk(fs);
                 }
                 if (disk.VhdFormat == VhdContainerFormat.FixedVhd)
                     VhdContainerHelper.EnsureFixedVhdFooterPreserved(disk);
@@ -4036,10 +4036,8 @@ namespace WinParted.Core
         private static uint GenerateRandomVolumeId32()
         {
             byte[] b = new byte[4];
-            using (var rng = new RNGCryptoServiceProvider())
-            {
-                rng.GetBytes(b);
-            }
+            var rng = new RNGCryptoServiceProvider();
+            rng.GetBytes(b);
             uint val = BitConverter.ToUInt32(b, 0);
             return val != 0u ? val : 0x57503230u;
         }
@@ -4047,18 +4045,16 @@ namespace WinParted.Core
         private static void FillCryptoRandom(byte[] buffer, int count)
         {
             if (buffer == null || count <= 0) return;
-            using (var rng = new RNGCryptoServiceProvider())
+            var rng = new RNGCryptoServiceProvider();
+            if (count == buffer.Length)
             {
-                if (count == buffer.Length)
-                {
-                    rng.GetBytes(buffer);
-                }
-                else
-                {
-                    byte[] tmp = new byte[count];
-                    rng.GetBytes(tmp);
-                    Buffer.BlockCopy(tmp, 0, buffer, 0, count);
-                }
+                rng.GetBytes(buffer);
+            }
+            else
+            {
+                byte[] tmp = new byte[count];
+                rng.GetBytes(tmp);
+                Buffer.BlockCopy(tmp, 0, buffer, 0, count);
             }
         }
 
